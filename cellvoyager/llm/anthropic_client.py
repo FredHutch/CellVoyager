@@ -4,12 +4,25 @@ from __future__ import annotations
 
 import os
 
-from cellvoyager.llm.base import LLMClient, NativeStructuredFailed, content_text, is_output_format_error, parse_native
+import logging
+
+from cellvoyager.llm.base import (
+    LLMClient,
+    NativeStructuredFailed,
+    content_text,
+    is_output_format_error,
+    output_limit_from_error,
+    parse_native,
+)
 from cellvoyager.llm.errors import LLMError, LLMRefusal
 from cellvoyager.llm.spec import ModelSpec, aws_region
 from cellvoyager.llm.structured import strict_json_schema
 
-DEFAULT_MAX_TOKENS = 16000
+log = logging.getLogger("cellvoyager.llm")
+
+# Requests are streamed, so a large ceiling can't run into the HTTP timeout (it applies between
+# chunks, not to the whole reply). You only pay for the tokens actually generated.
+DEFAULT_MAX_TOKENS = 64000
 
 # Models that take the server-side refusal fallback on the first-party API.
 # With fallbacks="default" the API re-runs a declined request on a fallback model
@@ -68,6 +81,7 @@ class AnthropicClient(LLMClient):
             ):
                 client_kwargs["api_key"] = "not-needed"  # local servers usually ignore it
             self.client = anthropic.Anthropic(**client_kwargs)
+        self._output_cap: int | None = None  # the model's real output limit, once an error reveals it
         self.use_fallbacks = (
             self.public_api
             and spec.model in _FALLBACK_MODELS
@@ -96,7 +110,7 @@ class AnthropicClient(LLMClient):
     def _kwargs(self, system, messages, max_tokens) -> dict:
         kw = {
             "model": self.model,
-            "max_tokens": max_tokens or self.max_output_tokens or DEFAULT_MAX_TOKENS,
+            "max_tokens": self._limit(max_tokens),
             "messages": self._convert(messages),
         }
         if system:
@@ -112,6 +126,28 @@ class AnthropicClient(LLMClient):
     def _messages(self):
         return self.client.beta.messages if self.use_fallbacks else self.client.messages
 
+    def _limit(self, max_tokens: int | None) -> int:
+        limit = max_tokens or self.max_output_tokens or DEFAULT_MAX_TOKENS
+        return min(limit, self._output_cap) if self._output_cap else limit
+
+    def _stream(self, kwargs: dict):
+        with self._messages.stream(**kwargs) as stream:
+            return stream.get_final_message()
+
+    def _send(self, kwargs: dict):
+        """Stream the request and return the final message. Streaming keeps long generations
+        (large max_tokens, extended thinking) from hitting the per-request HTTP timeout.
+        If the model's output limit is below max_tokens (older models), retry once at that limit."""
+        try:
+            return self._stream(kwargs)
+        except self._anthropic.BadRequestError as e:
+            cap = output_limit_from_error(getattr(e, "message", None) or str(e), kwargs["max_tokens"])
+            if cap is None:
+                raise
+            log.warning("%s: model allows at most %d output tokens; using that limit", self.spec.id, cap)
+            self._output_cap = cap
+            return self._stream({**kwargs, "max_tokens": cap})
+
     def _check(self, resp, allow_truncated: bool = False) -> str:
         if resp.stop_reason == "refusal":
             details = getattr(resp, "stop_details", None)
@@ -124,14 +160,14 @@ class AnthropicClient(LLMClient):
                 raise LLMError(f"{self.spec.id}: the conversation filled the model's context window")
             raise LLMError(
                 f"{self.spec.id}: output hit max_tokens; raise CELLVOYAGER_MAX_OUTPUT_TOKENS (currently "
-                f"{self.max_output_tokens or DEFAULT_MAX_TOKENS})"
+                f"{self._limit(None)})"
             )
         return text
 
     # ----- LLMClient hooks ----------------------------------------------------------------
 
     def _complete_text(self, system, messages, max_tokens) -> str:
-        resp = self._messages.create(**self._kwargs(system, messages, max_tokens))
+        resp = self._send(self._kwargs(system, messages, max_tokens))
         return self._check(resp, allow_truncated=True).strip()
 
     def _complete_native_structured(self, system, messages, schema, max_tokens):
@@ -139,9 +175,9 @@ class AnthropicClient(LLMClient):
         kw = self._kwargs(system, messages, max_tokens)
         kw["output_config"] = {**kw.get("output_config", {}), "format": _output_format(schema)}
         try:
-            # create(), not parse(): parse() validates the JSON before the stop reason can be
+            # A plain stream, not parse(): parse() validates the JSON before the stop reason can be
             # checked, so a refusal or a reply cut off at max_tokens would look like bad JSON.
-            resp = self._messages.create(**kw)
+            resp = self._send(kw)
         except (an.BadRequestError, an.UnprocessableEntityError) as e:
             if is_output_format_error(getattr(e, "message", None)):
                 raise NativeStructuredFailed(f"{type(e).__name__}: {e}", permanent=True) from e

@@ -119,9 +119,9 @@ Optional environment settings:
 
 | Variable | Effect |
 |---|---|
-| `CELLVOYAGER_MAX_OUTPUT_TOKENS` | Output token limit per model call (default: 16000 for models on the Anthropic Messages API, including Claude on Bedrock; 32000 for Amazon Ergo; other models use the provider's default) |
+| `CELLVOYAGER_MAX_OUTPUT_TOKENS` | Output token limit per model call. Default: 64000 for models on the Anthropic Messages API (including Claude on Bedrock) and for Amazon Ergo; other models use the provider's default, which on the OpenAI API is the model's maximum. These requests are streamed, so a long reply doesn't run into the request timeout, and you only pay for the tokens actually generated (thinking included). If a model's own output limit is lower (some older Claude models), CellVoyager uses that limit instead. This setting doesn't apply to the execution agent, which manages its own limits |
 | `CELLVOYAGER_REASONING_EFFORT` | Reasoning effort, e.g. `low`, `medium`, `high`, for models that support it |
-| `CELLVOYAGER_LLM_TIMEOUT` | Timeout per model call in seconds (default 600) |
+| `CELLVOYAGER_LLM_TIMEOUT` | Request timeout in seconds (default 600). For streamed requests (Anthropic API, Claude on Bedrock, Converse) it applies to each wait for the next chunk rather than to the whole reply |
 | `DEEP_RESEARCH_MODEL` | Model for the DeepResearch step when `--research-model` isn't given |
 | `CELLVOYAGER_RESEARCH_EFFORT` | Reasoning effort for the DeepResearch step on OpenAI reasoning models (default `high`) |
 | `CELLVOYAGER_OPENAI_API` | `responses` or `chat`: which API to use with OpenAI-style endpoints (default: the Responses API on the public OpenAI API, Chat Completions on other servers) |
