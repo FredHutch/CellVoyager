@@ -6,15 +6,23 @@ import base64
 import json
 import os
 
-from cellvoyager.llm.base import LLMClient, NativeStructuredFailed, content_text, strip_think
+from cellvoyager.llm.base import (
+    LLMClient,
+    NativeStructuredFailed,
+    content_text,
+    is_output_format_error,
+    parse_native,
+    strip_think,
+)
 from cellvoyager.llm.errors import LLMConfigError, LLMError, LLMRefusal
 from cellvoyager.llm.spec import ModelSpec, aws_region
-from cellvoyager.llm.structured import parse_into, schema_name, strict_json_schema
+from cellvoyager.llm.structured import schema_name, strict_json_schema
 
 # Default maxTokens by model family (substring of the model ID). Other models use their own default.
 # Ergo always reasons and its reasoning counts against maxTokens (AWS recommends at least 8,192).
 _DEFAULT_MAX_TOKENS = {"anthropic.claude": 16000, "amazon.ergo": 32000}
 _REFUSAL_STOPS = {"guardrail_intervened", "content_filtered"}
+_TRUNCATED_STOPS = {"max_tokens", "model_context_window_exceeded"}
 
 
 def _default_max_tokens(model: str) -> int | None:
@@ -86,11 +94,17 @@ class BedrockConverseClient(LLMClient):
         blocks = resp.get("output", {}).get("message", {}).get("content", []) or []
         return "".join(b["text"] for b in blocks if "text" in b)
 
+    def _truncated(self, stop: str, what: str = "") -> LLMError:
+        if stop == "model_context_window_exceeded":
+            return LLMError(f"{self.spec.id}: the conversation filled the model's context window{what}")
+        return LLMError(f"{self.spec.id}: output hit maxTokens{what}; raise CELLVOYAGER_MAX_OUTPUT_TOKENS")
+
     def _complete_text(self, system, messages, max_tokens) -> str:
         resp = self._request(system, messages, max_tokens)
         text = strip_think(self._text(resp))
-        if resp.get("stopReason") == "max_tokens" and not text:
-            raise LLMError(f"{self.spec.id}: output hit maxTokens; raise CELLVOYAGER_MAX_OUTPUT_TOKENS")
+        stop = resp.get("stopReason")
+        if stop in _TRUNCATED_STOPS and not text:
+            raise self._truncated(stop)
         return text
 
     def _complete_native_structured(self, system, messages, schema, max_tokens):
@@ -98,7 +112,7 @@ class BedrockConverseClient(LLMClient):
             "type": "json_schema",
             "structure": {
                 "jsonSchema": {
-                    "schema": json.dumps(strict_json_schema(schema)),
+                    "schema": json.dumps(strict_json_schema(schema, api=True)),
                     "name": schema_name(schema),
                     "description": (schema.__doc__ or schema.__name__).strip()[:200],
                 }
@@ -110,13 +124,13 @@ class BedrockConverseClient(LLMClient):
         except exc.ParamValidationError as e:  # botocore too old to know outputConfig
             raise NativeStructuredFailed(str(e), permanent=True) from e
         except exc.ClientError as e:
-            code = e.response.get("Error", {}).get("Code")
-            if code == "ValidationException":
-                raise NativeStructuredFailed(f"{code}: {e}", permanent=True) from e
+            error = e.response.get("Error", {})
+            # Only a complaint about outputConfig / the schema means structured output is
+            # unsupported; other validation errors (input too long, bad image, ...) surface.
+            if error.get("Code") == "ValidationException" and is_output_format_error(error.get("Message")):
+                raise NativeStructuredFailed(f"ValidationException: {error.get('Message')}", permanent=True) from e
             raise
-        if resp.get("stopReason") == "max_tokens":
-            raise LLMError(f"{self.spec.id}: output hit maxTokens before the JSON was complete; raise CELLVOYAGER_MAX_OUTPUT_TOKENS")
-        try:
-            return parse_into(schema, self._text(resp))
-        except ValueError as e:
-            raise NativeStructuredFailed(str(e)) from e
+        stop = resp.get("stopReason")
+        if stop in _TRUNCATED_STOPS:
+            raise self._truncated(stop, " before the JSON was complete")
+        return parse_native(schema, strip_think(self._text(resp)))

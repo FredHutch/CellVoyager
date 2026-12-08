@@ -91,11 +91,15 @@ class ModelSpec:
         return "converse"
 
     def resolved_base_url(self) -> str | None:
-        """The base URL the client should use (None = the SDK's own default)."""
+        """The base URL the client should use (None = the SDK's own default).
+
+        Anthropic-style URLs are returned without a trailing /v1, because the Anthropic SDKs
+        and Claude Code append /v1/messages themselves."""
         if self.provider == "openai":
             return self.base_url or os.environ.get("OPENAI_BASE_URL") or None
         if self.provider == "anthropic":
-            return self.base_url or os.environ.get("ANTHROPIC_BASE_URL") or None
+            url = self.base_url or os.environ.get("ANTHROPIC_BASE_URL")
+            return anthropic_root(url) if url else None
         if self.provider == "ollama":
             return ollama_host(self.base_url) + "/v1"
         if self.provider == "moonshot":
@@ -108,6 +112,8 @@ class ModelSpec:
                 )
             return url
         if self.provider == "bedrock":
+            if self.base_url and self.bedrock_endpoint == "mantle":
+                return anthropic_root(self.base_url)
             return self.base_url or None
         return None
 
@@ -142,6 +148,12 @@ class ModelSpec:
         if self.provider == "bedrock":
             return "anthropic" in self.model or self.model.startswith("arn:")
         return False
+
+
+def anthropic_root(url: str) -> str:
+    """An Anthropic Messages endpoint root: no trailing slash or /v1 (clients add /v1/messages)."""
+    url = url.strip().rstrip("/")
+    return url[: -len("/v1")] if url.endswith("/v1") else url
 
 
 def ollama_host(base_url: str | None = None) -> str:
@@ -236,8 +248,8 @@ def resolve_execution_spec(
 ) -> ModelSpec:
     """Execution model for a run. Defaults to the hypothesis model when it can do the job
     (claude mode needs an Anthropic-compatible endpoint). Otherwise a Bedrock hypothesis model
-    (e.g. Amazon Ergo) gets Claude on Bedrock with the same geographic prefix, so the run stays
-    on AWS; anything else gets DEFAULT_MODEL."""
+    (e.g. Amazon Ergo) gets Claude on Bedrock with the same geographic prefix (or, if it has
+    none, the prefix for the AWS region), so the run stays on AWS; anything else gets DEFAULT_MODEL."""
     if execution_model:
         return parse_model_spec(execution_model, execution_base_url)
     if execution_mode != "claude" or hypothesis_spec.supports_claude_agent:
@@ -246,9 +258,20 @@ def resolve_execution_spec(
         return hypothesis_spec
     if hypothesis_spec.provider == "bedrock":
         m = _BEDROCK_GEO_PREFIX.match(hypothesis_spec.model)
-        geo = m.group(1) if m else "us"
+        geo = m.group(1) if m else bedrock_geo_prefix(aws_region())
         return ModelSpec("bedrock", f"{geo}.anthropic.{DEFAULT_MODEL.split('/', 1)[1]}", execution_base_url)
     return parse_model_spec(DEFAULT_MODEL, execution_base_url)
+
+
+def bedrock_geo_prefix(region: str | None) -> str:
+    """Cross-region inference profile prefix for an AWS region (us-east-1 -> 'us')."""
+    region = (region or "").strip().lower()
+    if region.startswith("us-gov-"):
+        return "us-gov"
+    for start, geo in (("us-", "us"), ("eu-", "eu"), ("ap-", "apac")):
+        if region.startswith(start):
+            return geo
+    return "global"
 
 
 def resolve_research_spec(research_model: "str | ModelSpec | None", hypothesis_spec: ModelSpec) -> ModelSpec | None:

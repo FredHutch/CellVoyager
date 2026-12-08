@@ -167,7 +167,11 @@ class HypothesisGenerator:
         # Generate comprehensive jupyter summary including outputs and errors
         jupyter_summary = self.generate_jupyter_summary(notebook_cells)
 
-        prompt = open(os.path.join(self.prompt_dir, "incorporate_critque.txt")).read()
+        prompt_path = os.path.join(self.prompt_dir, "incorporate_critique.txt")
+        old_path = os.path.join(self.prompt_dir, "incorporate_critque.txt")  # name before the typo fix
+        if not os.path.exists(prompt_path) and os.path.exists(old_path):  # older custom --prompt-dir
+            prompt_path = old_path
+        prompt = open(prompt_path).read()
         prompt = prompt.format(
             hypothesis=hypothesis,
             analysis_plan=analysis_plan,

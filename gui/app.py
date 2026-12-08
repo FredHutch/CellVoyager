@@ -4,8 +4,8 @@ Run with: streamlit run gui/app.py
 Analysis runs on gui/pages/analysis.py (separate page, no home content).
 """
 import datetime
+import html
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -24,6 +24,9 @@ import streamlit as st
 import gui.common as g
 from cellvoyager.llm import DEFAULT_MODEL, LLMConfigError, check_credentials, describe, parse_model_spec
 from cellvoyager.llm.spec import describe_aws_auth, ollama_host, resolve_execution_spec, resolve_research_spec
+
+# Per-session defaults (every browser session / reload needs them, not just the first one)
+g.init_session_state()
 
 
 @st.cache_data(ttl=20, show_spinner=False)
@@ -71,17 +74,12 @@ ROOT = g.ROOT
 UPLOADS_DIR = g.UPLOADS_DIR
 OUTPUTS_BASE = g.OUTPUTS_BASE
 _LAST_RUN_FILE = g._LAST_RUN_FILE
-_RUN_INTERACTIVE_FILE = g._RUN_INTERACTIVE_FILE
 _RUN_LOG_FILE = g._RUN_LOG_FILE
 _RUN_PID_FILE = g._RUN_PID_FILE
 
-DEMO_MODE = os.getenv("CELLVOYAGER_DEMO_MODE", "0") == "1"
-FIXED_H5AD_PATH = Path(
-    os.getenv("CELLVOYAGER_FIXED_H5AD_PATH", str(ROOT / "example" / "covid19.h5ad"))
-).resolve()
-FIXED_PAPER_PATH = Path(
-    os.getenv("CELLVOYAGER_FIXED_PAPER_PATH", str(ROOT / "example" / "covid19_summary.txt"))
-).resolve()
+_ANALYSIS_NAME_ERROR = (
+    "Analysis name may only contain letters, digits, '.', '_' and '-' (no spaces or slashes)."
+)
 
 LOGO_PATH = ROOT / "gui" / "assets" / "logo.jpeg"
 ICON_PATH = ROOT / "gui" / "assets" / "symbol.jpeg"
@@ -92,20 +90,20 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-import streamlit.components.v1 as components
-components.html('<script>try{window.parent.document.title="CellVoyager"}catch(e){}</script>', height=0)
+g._run_js('<script>try{document.title="CellVoyager"}catch(e){}</script>')
 
 # Auto-expand the sidebar if it is currently collapsed
-components.html("""
+g._run_js("""
 <script>
 (function() {
-  var doc = (window.parent || window).document;
+  var doc = document;
   var tries = 0;
   function expand() {
     tries++;
     if (tries > 50) return;
     // Click the collapsed-control expand button if present
-    var btn = doc.querySelector('[data-testid="collapsedControl"] button')
+    var btn = doc.querySelector('[data-testid="stExpandSidebarButton"]')
+           || doc.querySelector('[data-testid="collapsedControl"] button')
            || doc.querySelector('[data-testid="collapsedControl"]');
     if (btn) { try { btn.click(); } catch(e) {} return; }
     setTimeout(expand, 150);
@@ -113,7 +111,7 @@ components.html("""
   expand();
 })();
 </script>
-""", height=0)
+""")
 
 # Inject custom styles
 st.markdown("""
@@ -578,73 +576,62 @@ with st.sidebar:
 
     st.markdown("### 📁 Data & context")
     st.markdown('<p class="cv-field-label">Dataset</p>', unsafe_allow_html=True)
-    if DEMO_MODE:
-        st.info("Demo mode enabled: using fixed COVID-19 dataset.")
-        st.session_state.home_h5ad_path = str(FIXED_H5AD_PATH) if FIXED_H5AD_PATH.exists() else None
-        if not st.session_state.get("home_dataset_summary"):
-            st.session_state["home_dataset_summary"] = (
-                "The dataset consists of Seq-Well single-cell RNA-seq profiles of peripheral blood "
-                "mononuclear cells from seven hospitalized COVID-19 patients (including ARDS cases) "
-                "and six healthy controls, comprising 44,721 cells across eight patient samples."
-            )
+    _existing_path = st.session_state.get("home_h5ad_path")
+    _replacing = st.session_state.get("home_replacing_h5ad", False)
+    if _existing_path and not _replacing:
+        _existing_name = html.escape(Path(_existing_path).name)
+        st.markdown(
+            f'<div class="cv-uploaded-chip">📂 {_existing_name}</div>',
+            unsafe_allow_html=True,
+        )
+        _r_col, _d_col = st.columns(2)
+        with _r_col:
+            if st.button("Replace", key="home_h5ad_replace", width="stretch"):
+                st.session_state["_home_pending_replace"] = True
+        with _d_col:
+            if st.button("Remove", key="home_h5ad_remove", width="stretch"):
+                st.session_state["_home_pending_remove"] = True
     else:
-        _existing_path = st.session_state.get("home_h5ad_path")
-        _replacing = st.session_state.get("home_replacing_h5ad", False)
-        if _existing_path and not _replacing:
-            _existing_name = Path(_existing_path).name
+        if _replacing and _existing_path:
+            _existing_name = html.escape(Path(_existing_path).name)
             st.markdown(
                 f'<div class="cv-uploaded-chip">📂 {_existing_name}</div>',
                 unsafe_allow_html=True,
             )
-            _r_col, _d_col = st.columns(2)
-            with _r_col:
-                if st.button("Replace", key="home_h5ad_replace", use_container_width=True):
-                    st.session_state["_home_pending_replace"] = True
-            with _d_col:
-                if st.button("Remove", key="home_h5ad_remove", use_container_width=True):
-                    st.session_state["_home_pending_remove"] = True
-        else:
-            if _replacing and _existing_path:
-                _existing_name = Path(_existing_path).name
-                st.markdown(
-                    f'<div class="cv-uploaded-chip">📂 {_existing_name}</div>',
-                    unsafe_allow_html=True,
-                )
-                # Hide the file uploader UI and cancel button — both stay in the DOM
-                st.markdown(
-                    '<style>'
-                    'section[data-testid="stSidebar"] [data-testid="stFileUploader"]'
-                    '{visibility:hidden!important;height:0!important;overflow:hidden!important;'
-                    'margin:0!important;padding:0!important}'
-                    'section[data-testid="stSidebar"] [data-testid="stButton"]'
-                    '{display:none!important}'
-                    '</style>',
-                    unsafe_allow_html=True,
-                )
-            h5ad_file = st.file_uploader(
-                "Dataset (.h5ad)",
-                type=["h5ad"],
-                help="Single-cell dataset in AnnData format",
-                key="home_h5ad_upload",
-                label_visibility="collapsed",
+            # Hide the file uploader UI and cancel button — both stay in the DOM
+            st.markdown(
+                '<style>'
+                'section[data-testid="stSidebar"] [data-testid="stFileUploader"]'
+                '{visibility:hidden!important;height:0!important;overflow:hidden!important;'
+                'margin:0!important;padding:0!important}'
+                'section[data-testid="stSidebar"] [data-testid="stButton"]'
+                '{display:none!important}'
+                '</style>',
+                unsafe_allow_html=True,
             )
-            if h5ad_file:
-                save_path = UPLOADS_DIR / h5ad_file.name
-                with open(save_path, "wb") as f:
-                    f.write(h5ad_file.getvalue())
-                st.session_state.home_h5ad_path = str(save_path)
-                st.session_state.pop("home_replacing_h5ad", None)
-                st.session_state["_home_pending_upload_done"] = True
+        h5ad_file = st.file_uploader(
+            "Dataset (.h5ad)",
+            type=["h5ad"],
+            help="Single-cell dataset in AnnData format",
+            key="home_h5ad_upload",
+            label_visibility="collapsed",
+        )
+        if h5ad_file:
+            # Base name only, in a fresh per-upload folder; streamed to disk
+            save_path = g._save_upload(h5ad_file)
+            st.session_state.home_h5ad_path = str(save_path)
+            st.session_state.pop("home_replacing_h5ad", None)
+            st.session_state["_home_pending_upload_done"] = True
+        else:
+            if not _replacing:
+                st.session_state.home_h5ad_path = None
             else:
-                if not _replacing:
-                    st.session_state.home_h5ad_path = None
-                else:
-                    # In replace mode: auto-open the file dialog, then auto-cancel if dismissed
-                    components.html("""
+                # In replace mode: auto-open the file dialog, then auto-cancel if dismissed
+                g._run_js("""
 <script>
 (function() {
-  var doc = (window.parent || window).document;
-  var win = window.parent || window;
+  var doc = document;
+  var win = window;
   var tries = 0;
 
   function findCancelBtn() {
@@ -682,9 +669,9 @@ with st.sidebar:
   clickBrowse();
 })();
 </script>
-""", height=0)
-                    if st.button("Cancel", key="home_h5ad_cancel"):
-                        st.session_state["_home_pending_cancel"] = True
+""")
+                if st.button("Cancel", key="home_h5ad_cancel"):
+                    st.session_state["_home_pending_cancel"] = True
 
     st.markdown('<p class="cv-field-label">Context</p>', unsafe_allow_html=True)
     context_source = st.radio(
@@ -702,34 +689,21 @@ with st.sidebar:
             help="A single file containing dataset summary, past analyses, focus directions, and biological background.",
             key="home_context_upload",
         )
-        if context_file:
-            txt = context_file.read().decode()
-            fp = UPLOADS_DIR / f"{st.session_state.home_analysis_name}_context.txt"
-            fp.write_text(txt, encoding="utf-8")
-            st.session_state.home_paper_file_path = str(fp)
-            st.session_state.home_paper_text = txt
-        else:
-            st.session_state.home_paper_file_path = None
-            st.session_state.home_paper_text = st.session_state.get("home_paper_text", "")
-    else:
-        st.session_state.home_paper_file_path = None
+        # Only the current upload counts: removing the file clears its text
+        st.session_state.home_paper_text = (
+            context_file.getvalue().decode("utf-8", errors="replace") if context_file else ""
+        )
 
     st.divider()
     st.markdown("### ⚙️ Run Configuration")
 
-    analysis_name = st.text_input("Analysis name", key="home_analysis_name", help="Output folders and logs")
-    if DEMO_MODE:
-        st.session_state.home_num_analyses = 1
-        st.number_input(
-            "Analyses",
-            min_value=1,
-            max_value=1,
-            value=1,
-            disabled=True,
-            help="Demo mode runs a single analysis to reduce memory pressure.",
-        )
-    else:
-        st.number_input("Analyses", min_value=1, max_value=20, key="home_num_analyses", help="Number of analyses to run")
+    analysis_name = st.text_input(
+        "Analysis name", key="home_analysis_name",
+        help="Output folders and logs. Letters, digits, '.', '_' and '-' only.",
+    )
+    if not g._valid_analysis_name((analysis_name or "").strip()):
+        st.error(_ANALYSIS_NAME_ERROR)
+    st.number_input("Analyses", min_value=1, max_value=20, key="home_num_analyses", help="Number of analyses to run")
     st.number_input("Max steps per analysis", min_value=1, max_value=50, key="home_max_iterations")
 
     st.markdown("### 🤖 Agent Behavior")
@@ -785,8 +759,6 @@ with st.sidebar:
         "bedrock/us.anthropic.claude-opus-5-5",
         "bedrock/us.amazon.ergo-1.0",
         "openai/gpt-6.2-astra",
-        "gpt-5.3",
-        "gpt-5.2",
         "kimi-k2.5",
         "kimi-latest",
     ]
@@ -813,8 +785,10 @@ with st.sidebar:
         "Execution model", _EXEC_MODEL_PRESETS, "home_execution_model", "",
         "Model that runs the analysis in the notebook (Claude Agent SDK). Needs an Anthropic-compatible "
         "endpoint: anthropic/..., bedrock/<Claude model ID>, or ollama/<model>. 'Same as hypothesis model' "
-        "falls back to Claude Sonnet 5.5 when the hypothesis model can't drive the agent: on Bedrock "
-        f"(e.g. for Amazon Ergo) bedrock/us.anthropic.claude-sonnet-5-5, otherwise {DEFAULT_MODEL}.",
+        "uses the hypothesis model when it can drive the agent; otherwise it falls back to Claude Sonnet 5.5: "
+        "on Bedrock for a Bedrock hypothesis model (e.g. Amazon Ergo), otherwise "
+        f"{DEFAULT_MODEL}. OpenAI-only models can't run the analysis here; use the command line with "
+        "--execution-mode legacy for that.",
         "home_execution_model",
     )
 
@@ -865,7 +839,7 @@ with st.sidebar:
         st.rerun()
 
 # Evaluated after the sidebar so home_h5ad_path is correctly set by the file uploader
-_h5ad_uploaded = bool(st.session_state.get("home_h5ad_path")) if not DEMO_MODE else FIXED_H5AD_PATH.exists()
+_h5ad_uploaded = bool(st.session_state.get("home_h5ad_path"))
 
 
 # Main area: status banner or getting started
@@ -900,7 +874,7 @@ _STEPS_HTML = """
 """
 
 if _h5ad_uploaded:
-    _fname = Path(st.session_state.get("home_h5ad_path", "")).name if not DEMO_MODE else FIXED_H5AD_PATH.name
+    _fname = html.escape(Path(st.session_state.get("home_h5ad_path", "")).name)
     _summary_filled = bool((st.session_state.get("home_dataset_summary") or "").strip())
     _readiness = "✅\u2003Ready to run" if _summary_filled else "⚠️\u2003Add a Dataset Summary below, change the run configurations as desired, and then run"
     st.markdown(
@@ -932,7 +906,7 @@ if st.session_state.get("home_context_source") == "Structured fields":
     )
     _run_btn_col, _ = st.columns([1, 4])
     with _run_btn_col:
-        _run_clicked = st.button("▶\u2003Run analysis", type="primary", key="run_btn_main", use_container_width=True)
+        _run_clicked = st.button("▶\u2003Run analysis", type="primary", key="run_btn_main", width="stretch")
 
     st.markdown('<p class="cv-optional-header">Additional context <span style="font-weight:400;opacity:0.55;">— optional</span></p>', unsafe_allow_html=True)
     st.caption("Guide the agent and help it avoid redundant work.")
@@ -968,17 +942,11 @@ else:
     st.info("Using uploaded summary file as full analysis context.")
     _run_btn_col2, _ = st.columns([1, 4])
     with _run_btn_col2:
-        _run_clicked = st.button("▶\u2003Run analysis", type="primary", key="run_btn_main_upload", use_container_width=True)
+        _run_clicked = st.button("▶\u2003Run analysis", type="primary", key="run_btn_main_upload", width="stretch")
 if _run_clicked and not st.session_state.get("run_started"):
     context_source = st.session_state.get("home_context_source", "Structured fields")
     if context_source == "Upload summary file":
-        uploaded_context = st.session_state.home_paper_text or ""
-        _paper_file_path = st.session_state.get("home_paper_file_path")
-        if not uploaded_context.strip() and _paper_file_path and Path(_paper_file_path).exists():
-            try:
-                uploaded_context = Path(_paper_file_path).read_text(encoding="utf-8")
-            except Exception:
-                pass
+        uploaded_context = st.session_state.get("home_paper_text") or ""
         _paper = f"""# USER CONTEXT PACKAGE
 context_source: uploaded_summary_file
 
@@ -1019,9 +987,8 @@ context_source: structured_fields
 ## Additional biological background
 {bio_background or "(none provided)"}
 """
-        _paper_file_path = None
-    _analysis_name = st.session_state.home_analysis_name
-    _num_analyses = 1 if DEMO_MODE else st.session_state.home_num_analyses
+    _analysis_name = (st.session_state.home_analysis_name or "").strip()
+    _num_analyses = st.session_state.home_num_analyses
     _max_iterations = st.session_state.home_max_iterations
     _interactive_mode = st.session_state.home_interactive_mode
     _intervene_every = st.session_state.home_intervene_every
@@ -1031,7 +998,7 @@ context_source: structured_fields
     _base_url = (st.session_state.get("home_base_url") or "").strip()
     _execution_base_url = (st.session_state.get("home_execution_base_url") or "").strip()
     _research_model = (st.session_state.get("home_research_model") or "").strip()
-    _h5ad_path = str(FIXED_H5AD_PATH) if DEMO_MODE else st.session_state.get("home_h5ad_path")
+    _h5ad_path = st.session_state.get("home_h5ad_path")
     _model_problems, _ = _validate_models(
         _model_name, _base_url, _execution_model, _execution_base_url, bool(_use_deepresearch), _research_model
     )
@@ -1039,14 +1006,14 @@ context_source: structured_fields
     if context_source == "Structured fields":
         _has_paper = bool((st.session_state.get("home_dataset_summary") or "").strip())
     else:
-        _has_paper = bool(_paper.strip()) or (_paper_file_path and Path(_paper_file_path).exists())
+        # The context package is a non-empty template; what matters is the uploaded text
+        _has_paper = bool(uploaded_context.strip())
     if _model_problems:
         _run_validation_error = "Fix the model settings in the sidebar: " + "; ".join(_model_problems)
+    elif not g._valid_analysis_name(_analysis_name):
+        _run_validation_error = _ANALYSIS_NAME_ERROR
     elif not _has_h5ad:
-        _run_validation_error = (
-            f"Fixed demo dataset not found at: {FIXED_H5AD_PATH}"
-            if DEMO_MODE else "Upload a dataset (.h5ad file) to run the analysis."
-        )
+        _run_validation_error = "Upload a dataset (.h5ad file) to run the analysis."
     elif not _has_paper:
         _run_validation_error = (
             "Provide context: dataset summary is required (other fields optional), "
@@ -1054,21 +1021,25 @@ context_source: structured_fields
         )
     else:
         h5ad_path = Path(_h5ad_path)
-        paper_path = UPLOADS_DIR / f"{_analysis_name}_paper.txt"
-        paper_path.write_text(_paper, encoding="utf-8")
         run_output_dir = OUTPUTS_BASE / f"{_analysis_name}_gui_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
         run_output_dir.mkdir(parents=True, exist_ok=True)
+        # The context file lives with the run, so resuming this run later reads this run's context
+        paper_path = run_output_dir / f"{_analysis_name}_paper.txt"
+        paper_path.write_text(_paper, encoding="utf-8")
         # Ensure a fresh run starts with no stale pause/stop/error control files.
         for control_file in (
             g._PAUSE_REQUEST_FILE,
             g._PAUSE_RESPONSE_FILE,
             g._EXECUTE_REQUEST_FILE,
+            g._EXECUTE_DONE_FILE,
             g._STEP_COUNT_FILE,
             g._STOP_REQUEST_FILE,
+            g._KILL_CELL_FILE,
+            g._RUNNING_CELL_FILE,
             g._AGENT_SUMMARY_FILE,
-            g._CHAT_REQUEST_FILE,
-            g._CHAT_RESPONSE_FILE,
+            g._GUI_SUMMARY_FILE,
             g._RUN_ERROR_FILE,
+            g._RUN_STATUS_FILE,
         ):
             (run_output_dir / control_file).unlink(missing_ok=True)
         st.session_state.pop("run_error", None)
@@ -1076,7 +1047,6 @@ context_source: structured_fields
         st.session_state.run_num_analyses = int(_num_analyses)
         OUTPUTS_BASE.mkdir(parents=True, exist_ok=True)
         _LAST_RUN_FILE.write_text(st.session_state.run_output_dir, encoding="utf-8")
-        (run_output_dir / _RUN_INTERACTIVE_FILE).write_text("1" if _interactive_mode else "0", encoding="utf-8")
         run_config = {
             "h5ad_path": str(h5ad_path),
             "paper_path": str(paper_path),
@@ -1090,6 +1060,7 @@ context_source: structured_fields
             "research_model": _research_model,
             "use_deepresearch": _use_deepresearch,
             "intervene_every": int(_intervene_every),
+            "interactive_mode": bool(_interactive_mode),
             "ding_on_pause": bool(st.session_state.get("home_ding_on_pause", False)),
             "num_analyses": int(_num_analyses),
         }
@@ -1122,9 +1093,8 @@ context_source: structured_fields
             cmd.append("--deepresearch")
             if _research_model:
                 cmd.extend(["--research-model", _research_model])
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["CELLVOYAGER_GUI_INTERACTIVE"] = "1"
+        # Between-analyses pauses follow the Interactive mode checkbox
+        env = g._run_env(bool(_interactive_mode))
         proc = subprocess.Popen(
             cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, bufsize=1, env=env, start_new_session=True,
@@ -1138,6 +1108,7 @@ context_source: structured_fields
         st.session_state.run_interactive_mode = True
         st.session_state.run_thread_started = True
         st.session_state.pop("_active_run_tab", None)
+        st.session_state.pop("_resume_analysis_idx", None)
         log_path = run_output_dir / _RUN_LOG_FILE
         t = threading.Thread(target=g._read_output, args=(proc, st.session_state.run_output, log_path))
         t.daemon = True
@@ -1172,12 +1143,11 @@ if _session_runs:
     for _tab, _run in zip(_run_tabs, _runs_reversed):
         with _tab:
             _out_dir = Path(_run["output_dir"])
-            _cfg_path = _out_dir / g._RUN_CONFIG_FILE
-            _err_file = _out_dir / g._RUN_ERROR_FILE
             _num = _run["num_analyses"]
+            _saved_error = g._saved_run_error(_out_dir)
 
             # Status badge
-            if _err_file.exists():
+            if _saved_error:
                 st.error("Crashed")
             else:
                 _notebooks = g._collect_notebooks_by_analysis(str(_out_dir), _num)
@@ -1194,9 +1164,6 @@ if _session_runs:
                 st.session_state.run_num_analyses = _num
                 st.session_state.pop("run_error", None)
                 # Restore error state if the run crashed
-                if _err_file.exists():
-                    try:
-                        st.session_state["run_error"] = _err_file.read_text(encoding="utf-8").strip()
-                    except Exception:
-                        pass
+                if _saved_error:
+                    st.session_state["run_error"] = _saved_error
                 st.switch_page("pages/analysis.py")

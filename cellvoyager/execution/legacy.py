@@ -4,9 +4,7 @@ Extracted from agent.py - Phase 2: Idea Execution.
 """
 import os
 import re
-import json
-import base64
-import datetime
+import queue
 import nbformat as nbf
 from nbformat.v4 import new_code_cell, new_output
 from jupyter_client import KernelManager
@@ -27,6 +25,9 @@ class IdeaExecutor:
     Executes analysis ideas (hypotheses) as Jupyter notebooks.
     Called after the hypothesis generation phase.
     """
+
+    # How long run_last_cell waits for kernel output before checking the kernel is alive.
+    IOPUB_POLL_SECONDS = 5
 
     def __init__(
         self,
@@ -100,7 +101,6 @@ class IdeaExecutor:
     def generate_next_step_analysis(self, analysis, attempted_analyses, notebook_cells, num_steps_left, seeded):
         hypothesis = analysis["hypothesis"]
         analysis_plan = analysis["analysis_plan"]
-        first_step_code = analysis["first_step_code"]
 
         # Update code memory with latest notebook cells
         self.update_code_memory(notebook_cells)
@@ -377,18 +377,30 @@ class IdeaExecutor:
 
         while True:
             try:
-                msg = self.kernel_client.get_iopub_msg(timeout=300)
-            except Exception:
-                break
+                msg = self.kernel_client.get_iopub_msg(timeout=self.IOPUB_POLL_SECONDS)
+            except queue.Empty:
+                # A silent cell may still be running: keep waiting while the kernel is alive.
+                if self.kernel_manager is not None and not self.kernel_manager.is_alive():
+                    outputs.append(
+                        new_output(
+                            output_type="error",
+                            ename="DeadKernelError",
+                            evalue="The kernel died while running this cell (it may have run out of memory)",
+                            traceback=[],
+                        )
+                    )
+                    break
+                continue
+
+            # Only this cell's messages count (a late idle from the previous cell must not end it).
+            if msg["parent_header"].get("msg_id") != msg_id:
+                continue
 
             msg_type = msg["msg_type"]
             content = msg["content"]
 
             if msg_type == "status" and content.get("execution_state") == "idle":
                 break
-
-            if msg["parent_header"].get("msg_id") != msg_id:
-                continue
 
             if msg_type == "stream":
                 outputs.append(
@@ -518,11 +530,6 @@ print(f"Data loaded: {{adata.shape[0]}} cells and {{adata.shape[1]}} genes")
         Returns:
             updated past_analyses string
         """
-
-        def namer(analysis_idx, step_idx):
-            return f"{analysis_idx+1}_{step_idx}"
-
-        hypotheses_analysis = []
         self.code_memory = []
 
         print(f"\n🚀 Executing Analysis {analysis_idx+1}")
@@ -530,6 +537,60 @@ print(f"Data loaded: {{adata.shape[0]}} cells and {{adata.shape[1]}} genes")
         if not self.start_persistent_kernel():
             print(f"⚠️ Failed to start kernel for analysis {analysis_idx+1}. Skipping...")
             return past_analyses
+
+        state = {"notebook": None, "hypothesis": analysis["hypothesis"], "steps_run": 0}
+        completed = False
+        try:
+            self._run_analysis_steps(analysis, past_analyses, analysis_idx, seeded, state)
+            completed = True
+        finally:
+            # Save what was done and free the kernel (it holds the dataset) even when a step
+            # raised, e.g. LLMRefusal; the exception still propagates to the caller.
+            if state["notebook"] is not None:
+                self._save_notebook(state["notebook"], analysis_idx, completed)
+            self.stop_persistent_kernel()
+            state["notebook"] = None
+            import gc
+            gc.collect()
+
+        print(f"✅ Completed Analysis {analysis_idx+1}")
+
+        if state["steps_run"]:
+            analysis_summary = f"Analysis {analysis_idx+1}: {state['hypothesis']}\n"
+            return past_analyses + analysis_summary
+        else:
+            return past_analyses
+
+    def _save_notebook(self, notebook, analysis_idx, completed):
+        notebook_path = os.path.join(
+            self.output_dir, f"{self.analysis_name}_analysis_{analysis_idx+1}.ipynb"
+        )
+        try:
+            with open(notebook_path, "w", encoding="utf-8") as f:
+                clean_notebook = self.cleanup_notebook_outputs(notebook)
+                nbf.write(clean_notebook, f)
+        except Exception as e:
+            print(f"⚠️ Could not save notebook {notebook_path}: {e}")
+            return
+        if completed:
+            print(f"💾 Saved notebook to: {notebook_path}")
+            self.logger.log_response(
+                f"ANALYSIS {analysis_idx+1} COMPLETED - Notebook saved to: {notebook_path}",
+                "analysis_complete",
+            )
+        else:
+            print(f"💾 Saved partial notebook to: {notebook_path}")
+            self.logger.log_response(
+                f"ANALYSIS {analysis_idx+1} STOPPED EARLY - Partial notebook saved to: {notebook_path}",
+                "analysis_incomplete",
+            )
+
+    def _run_analysis_steps(self, analysis, past_analyses, analysis_idx, seeded, state):
+        """The steps of execute_idea. Records progress in `state` (notebook, latest hypothesis,
+        steps run) so execute_idea can save a partial notebook if a step raises."""
+
+        def namer(analysis_idx, step_idx):
+            return f"{analysis_idx+1}_{step_idx}"
 
         hypothesis = analysis["hypothesis"]
         analysis_plan = analysis["analysis_plan"]
@@ -540,6 +601,7 @@ print(f"Data loaded: {{adata.shape[0]}} cells and {{adata.shape[1]}} genes")
             plan_markdown += f"- {step}\n"
 
         notebook = self.create_initial_notebook(hypothesis)
+        state["notebook"] = notebook
         _, _, notebook = self.run_last_cell(notebook)
 
         notebook.cells.append(nbf.v4.new_markdown_cell(plan_markdown))
@@ -653,7 +715,7 @@ print(f"Data loaded: {{adata.shape[0]}} cells and {{adata.shape[1]}} genes")
                     )
                     notebook.cells.append(interpretation_cell)
 
-            hypotheses_analysis.append(hypothesis)
+            state["steps_run"] += 1
 
             if iteration < self.max_iterations - 1:
                 num_steps_left = self.max_iterations - iteration - 1
@@ -719,30 +781,4 @@ print(f"Data loaded: {{adata.shape[0]}} cells and {{adata.shape[1]}} genes")
                 current_code = modified_code
 
             self.update_code_memory(notebook.cells)
-
-        notebook_path = os.path.join(
-            self.output_dir, f"{self.analysis_name}_analysis_{analysis_idx+1}.ipynb"
-        )
-        with open(notebook_path, "w", encoding="utf-8") as f:
-            clean_notebook = self.cleanup_notebook_outputs(notebook)
-            nbf.write(clean_notebook, f)
-            print(f"💾 Saved notebook to: {notebook_path}")
-
-        self.logger.log_response(
-            f"ANALYSIS {analysis_idx+1} COMPLETED - Notebook saved to: {notebook_path}",
-            "analysis_complete",
-        )
-
-        self.stop_persistent_kernel()
-
-        del notebook
-        import gc
-        gc.collect()
-
-        print(f"✅ Completed Analysis {analysis_idx+1}")
-
-        if hypotheses_analysis:
-            analysis_summary = f"Analysis {analysis_idx+1}: {hypothesis}\n"
-            return past_analyses + analysis_summary
-        else:
-            return past_analyses
+            state["hypothesis"] = hypothesis

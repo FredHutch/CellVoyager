@@ -3,8 +3,8 @@ This analysis plan is for generating a novel single-cell transcriptomic analysis
 conducted in the research paper below and distinct from the previous analyses attempted.
 
 Your role is to provide feedback for the first step python code as well as for the analysis plan.
-Ensure that the code following the coding guidelines below as well.
-Finally, ensure that the functions used being used properly with appropriate parameters; use the documentation
+Ensure that the code follows the coding guidelines below as well.
+Finally, ensure that the functions are used properly with appropriate parameters; use the documentation
 from the functions used in the code to judge this. 
 Only return the feedback, nothing else. Keep the feedback thorough but concise. 
 
