@@ -8,7 +8,7 @@ This is a fork of [zou-group/CellVoyager](https://github.com/zou-group/CellVoyag
 
 # Installation
 
-Clone the repository and create the conda environment:
+Clone the repository and create the conda environment (Python 3.12):
 
 ```bash
 git clone https://github.com/FredHutch/CellVoyager.git
@@ -17,12 +17,50 @@ conda env create -f environment.yml
 conda activate CellVoyager
 ```
 
-CellVoyager needs credentials for the model providers you use. Put them in a `.env` file in the project root (only the ones you need):
+The Claude execution agent runs through the Claude Agent SDK, which the environment installs and which bundles the Claude Code CLI, so there's nothing else to install.
 
+## Credentials
+
+CellVoyager can use OpenAI, Anthropic, AWS Bedrock, Ollama, Moonshot and any OpenAI- or Anthropic-compatible server (see [Models and providers](#models-and-providers)). Set credentials only for the providers you use, either in your shell or in a `.env` file in the project root. The CLI and the GUI load `.env` automatically, and it is git-ignored.
+
+With no model options, CellVoyager uses `anthropic/claude-sonnet-5-5` for everything, so the default setup only needs `ANTHROPIC_API_KEY`. This `.env` lists the settings for every provider; uncomment the ones you need:
+
+```dotenv
+# Anthropic API (the default models)
+ANTHROPIC_API_KEY=sk-ant-...
+
+# OpenAI API
+# OPENAI_API_KEY=sk-...
+
+# AWS Bedrock: choose one way to authenticate (details in "AWS credentials for Bedrock")
+# 1. a named profile: SSO (run `aws sso login --profile NAME` first) or keys in ~/.aws/credentials
+# AWS_PROFILE=my-bedrock-profile
+# AWS_REGION=us-west-2
+# 2. a Bedrock API key
+# AWS_BEARER_TOKEN_BEDROCK=...
+# 3. access keys; add AWS_SESSION_TOKEN for temporary keys
+# AWS_ACCESS_KEY_ID=...
+# AWS_SECRET_ACCESS_KEY=...
+# AWS_SESSION_TOKEN=...
+
+# Ollama: no key needed for a local server
+# OLLAMA_HOST=http://localhost:11434
+# OLLAMA_API_KEY=...   (only when OLLAMA_HOST points at https://ollama.com)
+
+# Moonshot / Kimi
+# MOONSHOT_API_KEY=...
+
+# Any OpenAI-compatible server (vLLM, LM Studio, llama.cpp, LiteLLM proxy, OpenRouter, Azure OpenAI v1, ...)
+# OPENAI_COMPATIBLE_BASE_URL=http://localhost:8000/v1
+# OPENAI_COMPATIBLE_API_KEY=...
+
+# Gateways or proxies in front of the OpenAI or Anthropic API
+# OPENAI_BASE_URL=https://gateway.example.com/v1
+# ANTHROPIC_BASE_URL=https://gateway.example.com
+# ANTHROPIC_AUTH_TOKEN=...   (bearer token, if your gateway uses one instead of an API key)
 ```
-ANTHROPIC_API_KEY=sk-ant-xxxxxxxxxxxxx
-OPENAI_API_KEY=sk-xxxxxxxxxxxxx
-```
+
+Before a run starts, the CLI and the GUI check that every model the run will use has credentials, and show which provider and endpoint each one will use. For Bedrock they also verify the AWS credentials and say which ones will be used. A missing key or an expired login is reported with the fix instead of failing partway through a run.
 
 To run the test suite (it doesn't call any model APIs, so no keys are needed):
 
@@ -71,6 +109,8 @@ Before a run starts, CellVoyager prints which credentials it will use and checks
 
 The execution agent (the default `claude` execution mode) runs on the Claude Agent SDK, so it needs an endpoint that speaks the Anthropic Messages API: `anthropic/...` (including an Anthropic-compatible server via `--execution-base-url`), `bedrock/<Claude model ID>`, or `ollama/<model>` (Ollama 0.14 or later). For models that only speak the OpenAI API, use `--execution-mode legacy` (CLI only; the GUI always uses the Claude execution agent), which works with every provider. Its plot interpretation step sends images to the execution model; with a text-only model such as Amazon Ergo it interprets the text output instead.
 
+The execution agent needs a model that handles tool calls well. With Ollama and other local servers, use a capable tool-calling model.
+
 The DeepResearch step uses the provider's built-in web search tool, so it needs the OpenAI or Anthropic API. On other providers it is skipped with a warning.
 
 Structured output uses each provider's native JSON-schema mode. If an endpoint doesn't support it (some local servers), CellVoyager asks for JSON in the prompt, validates it, and retries.
@@ -79,8 +119,8 @@ Optional environment settings:
 
 | Variable | Effect |
 |---|---|
-| `CELLVOYAGER_MAX_OUTPUT_TOKENS` | Output token limit per model call (default 16000 for Claude models) |
-| `CELLVOYAGER_REASONING_EFFORT` | Reasoning effort, e.g. `low`, `medium`, `high` |
+| `CELLVOYAGER_MAX_OUTPUT_TOKENS` | Output token limit per model call (default: 16000 for models on the Anthropic Messages API, including Claude on Bedrock; 32000 for Amazon Ergo; other models use the provider's default) |
+| `CELLVOYAGER_REASONING_EFFORT` | Reasoning effort, e.g. `low`, `medium`, `high`, for models that support it |
 | `CELLVOYAGER_LLM_TIMEOUT` | Timeout per model call in seconds (default 600) |
 | `DEEP_RESEARCH_MODEL` | Model for the DeepResearch step when `--research-model` isn't given |
 | `CELLVOYAGER_RESEARCH_EFFORT` | Reasoning effort for the DeepResearch step on OpenAI reasoning models (default `high`) |
@@ -170,7 +210,7 @@ The GUI always uses the Claude execution agent, so the execution model needs an 
 | Past Analyses Tried | Any analyses that you've already conducted and want the agent to build on top of |
 | Directions to Focus On | Guides the agent on which general topics you want to explore (e.g. IL-17 pathway genes) |
 | Additional Biological Background | Any biological background you think would benefit the agent |
-| Analysis Name | The name under which your analysis will be saved in the `outputs/` folder |
+| Analysis Name | The name under which your analysis will be saved in the `outputs/` folder (letters, digits, `.`, `_` and `-` only) |
 | Analyses | How many analyses you want the agent to conduct |
 | Max steps per analysis | Maximum number of steps for each analysis (can always extend during the analysis if needed) |
 | Interactive mode | Pauses every N steps (set with "Intervene every N steps" below the checkbox) for your feedback; recommended to have on. When it's off, the run doesn't pause at all, not even between analyses; the Stop Analysis button still pauses it |
@@ -191,9 +231,9 @@ The GUI always uses the Claude execution agent, so the execution model needs an 
 | Feedback for the agent | Any feedback you want to give the agent for its next N steps |
 | Continue Analysis | Continues the analysis with any provided feedback |
 | Continue to Next Analysis | Shown when the run pauses between analyses. Starts the next analysis (Continue Analysis keeps extending the current one instead) |
-| Edit Analysis | Lets you edit, insert, and run code cells. Ideal for manually extending/exploring an agent's analysis |
+| Edit Analysis | Lets you edit, insert, and run code cells while the agent is paused. Run Code Cell runs the cell in the agent's kernel, and Kill stops a running cell. Ideal for manually extending/exploring an agent's analysis. Not offered between analyses |
 | Finish Analysis | Instructs the agent to wrap up the analysis and summarize its findings |
-| Chat with Agent | Live chatbox (one for each analysis) with the agent |
+| Chat with Agent | Ask questions about an analysis (one chat per analysis). Answers come from the run's utility model (the hypothesis model unless `--utility-model` is set), based on the notebook's contents |
 
 
 ## Terminal
@@ -221,12 +261,16 @@ python run_cellvoyager.py --h5ad-path PATH_TO_H5AD_DATASET \
 | `--deepresearch` | Run the DeepResearch web-search step (OpenAI or Anthropic API) for extra biological background before generating ideas |
 | `--no-self-critique` | Skip the critique-and-revise step for analysis plans |
 | `--no-vlm` | Don't use figures: analyses print text results only, and are interpreted from text |
+| `--output-home`, `--output-dir` | Where runs are written: `<output-home>/outputs/<name>_<timestamp>/` (default: the current directory), or exactly `--output-dir` |
+| `--prompt-dir` | Use your own copy of the prompt templates in `cellvoyager/prompts/` |
+| `--no-documentation` | Don't add scanpy function documentation to the critique and fix prompts |
 | `--interactive` | Pause every N steps (`--intervene-every N`) for feedback in the terminal; you can edit the notebook in `outputs/<run>/` between steps. It also pauses between analyses: press Enter (optionally with feedback) to continue, `/extend [note]` to keep working on the current analysis, or `/stop` to end the run. Claude execution mode only. |
 | `--intervene-every N` | With `--interactive`, how many steps between pauses (default: 1; Claude execution mode only) |
+| `--resume --resume-output-dir DIR` | Re-open a finished GUI run: re-run notebook `--resume-analysis-idx N` (default 1) to restore its kernel state, then continue interactively. Claude execution mode only |
 
 Run `python run_cellvoyager.py --help` for the full list of options.
 
-The agent builds a Jupyter notebook in `outputs/<run>/` and updates it as each step runs. The execution agent's full transcript is written to `outputs/<run>/claude_execution.log`, and `outputs/<run>/.run_status.json` records the exit status. If one analysis fails (for example by reaching `--max-turns`), its partial notebook is kept and the run continues with the next analysis.
+The agent builds a Jupyter notebook in `outputs/<run>/` and updates it as each step runs. The execution agent's full transcript is written to `outputs/<run>/claude_execution.log`, `outputs/<run>/.run_status.json` records the exit status, and the run's prompt and response log goes to `logs/` (set with `--log-home`). If one analysis fails (for example by reaching `--max-turns`), its partial notebook is kept and the run continues with the next analysis.
 
 # Example
 
