@@ -124,17 +124,3 @@ def get_documentation(code: str, max_characters: int = 10000) -> str:
     
     full_docs = "\n\n".join(docs)
     return full_docs[:max_characters]
-
-
-# --- Usage Example ---
-
-code = """
-import scanpy as sc
-import numpy as np
-from matplotlib import pyplot as plt
-
-X = np.vstack([np.random.random((100, 2)), np.random.random((100, 2))])
-plt.scatter(X[:,0], X[:,1])
-"""
-
-print(len(get_documentation(code)))
