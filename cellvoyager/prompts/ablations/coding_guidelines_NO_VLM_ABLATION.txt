@@ -1,7 +1,7 @@
 Guidelines for constructing the analyses:
     1. The analyses should focus on the central disease/condition in the paper but must analyze the disease/condition in a novel way. As a result, you must ensure that the analysis has minimal overlap with both the analyses in the paper and with those already attempted.
     2. The output of the code should only be text, NO FIGURES ARE ALLOWED.
-    3. When relevant, use statistical tests to determine statistical significance. Ensure that you are printing the results of these
+    3. When relevant, use statistical tests to determine statistical significance. Ensure that you are printing the results of these tests.
     4. For analyses that depend on celltype, look at each celltype separately. Focus on the celltypes that you think will be most relevant.
     5. For suggesting novel analyses not present in the paper, focus on using new computational methods, looking at new celltypes/genes/features, and finding new ways to visualize the dataset.
     6. Each analysis should be entirely self-contained, not relying on any external analyses or datasets. It should be able to be run without changing anything.

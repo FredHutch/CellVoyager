@@ -5,10 +5,8 @@ Uses HypothesisGenerator (cellvoyager.hypothesis) and either IdeaExecutor
 """
 import os
 import datetime
-import pandas as pd
 import numpy as np
 import h5py
-from h5py import Dataset, Group
 
 import anndata
 
@@ -56,15 +54,17 @@ class AnalysisAgentV2:
             model_name: Hypothesis-generation model spec, e.g. "anthropic/claude-sonnet-5-5",
                 "bedrock/anthropic.claude-sonnet-5-5", "ollama/qwen3" (see cellvoyager/llm/spec.py).
             base_url: Optional endpoint override for the hypothesis model.
-            execution_mode: "legacy" (default) uses IdeaExecutor;
-                "claude" uses ClaudeJupyterExecutor (live Jupyter + Claude Agent SDK).
+            execution_mode: "legacy" (this class's default) uses IdeaExecutor;
+                "claude" (the CLI's default) uses ClaudeJupyterExecutor: a Claude Agent SDK agent
+                editing the notebook through CellVoyager's own MCP notebook server and kernel.
             execution_model / execution_base_url: Model (and endpoint) for code execution.
                 Defaults to the hypothesis model when it can do the job.
             research_model: Model for the web-search research step (OpenAI or Anthropic API).
             utility_model: Model for short summaries/chat. Defaults to the hypothesis model.
             anthropic_api_key: Optional explicit Anthropic key for the Claude execution agent.
             **execution_kwargs: Passed to ClaudeJupyterExecutor when execution_mode="claude",
-                e.g. jupyter_port=8888, auto_start_jupyter=True, stop_jupyter_on_complete=False.
+                e.g. interactive_mode=True, intervene_every=1, max_turns=240 (default:
+                max(60, 30 * max_iterations)). Ignored in legacy mode.
         """
         self.h5ad_path = h5ad_path
         self.paper_summary = open(paper_summary_path).read()
@@ -130,7 +130,12 @@ class AnalysisAgentV2:
         else:
             if execution_mode == "claude":
                 print("Loading h5ad metadata for summarization (no full AnnData load)...")
-                self.adata_summary = self._summarize_adata_obs_only(self.h5ad_path, length_cutoff=25)
+                try:
+                    self.adata_summary = self._summarize_adata_obs_only(self.h5ad_path, length_cutoff=25)
+                except Exception as e:
+                    # The notebook loads the data itself; a summary failure shouldn't stop the run.
+                    print(f"Warning: could not read .obs from {self.h5ad_path}: {e}")
+                    self.adata_summary = "(Could not summarize adata.obs; inspect it in the notebook.)"
             else:
                 print("Loading anndata for summarization...")
                 self.adata_summary = self._summarize_adata_full(self.h5ad_path)
@@ -316,84 +321,18 @@ class AnalysisAgentV2:
         return "Below is a description of the columns in adata.obs:\n" + self._summarize_df(self.adata_obs, length_cutoff)
 
     def _load_h5ad_obs(self, h5ad_path):
-        """Load just the .obs data from an h5ad file while preserving data types"""
+        """Load just .obs from an h5ad file (no expression matrix), with its real dtypes.
+
+        Uses anndata's own element reader, so every on-disk encoding anndata writes is
+        handled: categoricals, nullable strings/booleans/integers, and named indexes.
+        """
+        try:
+            from anndata.io import read_elem
+        except ImportError:  # anndata < 0.11
+            from anndata.experimental import read_elem
+
         with h5py.File(h5ad_path, "r") as f:
-            obs_dict = {}
-
-            for raw_k in [k for k in f["obs"].keys() if not k.startswith("_")]:
-                k = raw_k.decode("utf-8") if isinstance(raw_k, bytes) else raw_k
-                item = f["obs"][raw_k]
-                if isinstance(item, Dataset):
-                    data = item[:]
-                elif isinstance(item, Group) and "codes" in item.keys() and "categories" in item.keys():
-                    data = item["codes"][:]
-                    categories = item["categories"][:]
-                    categories = [
-                        x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in categories
-                    ]
-                    data = pd.Categorical.from_codes(
-                        data.astype(int) if not np.issubdtype(data.dtype, np.integer) else data,
-                        categories=categories,
-                    )
-                else:
-                    raise ValueError(f"Didnt account for this datatype in h5ad: {type(item)}")
-
-                if "categories" in item.attrs:
-                    try:
-                        cat_ref = item.attrs["categories"]
-                        if isinstance(cat_ref, h5py.h5r.Reference):
-                            cat_vals = f[cat_ref][:]
-                            categories = [
-                                x.decode("utf-8") if isinstance(x, bytes) else str(x)
-                                for x in cat_vals
-                            ]
-                        else:
-                            cat_vals = cat_ref[:]
-                            categories = [
-                                x.decode("utf-8") if isinstance(x, bytes) else str(x)
-                                for x in cat_vals
-                            ]
-                        data = pd.Categorical.from_codes(
-                            data.astype(int) if not np.issubdtype(data.dtype, np.integer) else data,
-                            categories=categories,
-                        )
-                    except Exception as e:
-                        print(f"Warning: Error with categorical {k}: {str(e)}")
-                        data = np.array(
-                            [
-                                x.decode("utf-8") if isinstance(x, bytes) else str(x)
-                                for x in data
-                            ]
-                        )
-                elif (
-                    data.dtype.kind in ["S", "O"]
-                    or h5py.check_string_dtype(f["obs"][raw_k].dtype) is not None
-                ):
-                    try:
-                        data = np.array(
-                            [
-                                x.decode("utf-8") if isinstance(x, bytes) else str(x)
-                                for x in data
-                            ]
-                        )
-                    except Exception as e:
-                        print(f"Warning: Error decoding strings in {k}: {str(e)}")
-
-                obs_dict[k] = data
-
-            try:
-                if "_index" in f["obs"]:
-                    idx = f["obs"]["_index"][:]
-                    index = np.array(
-                        [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in idx]
-                    )
-                else:
-                    index = None
-            except Exception as e:
-                print(f"Warning: Error processing index: {str(e)}")
-                index = None
-
-        df = pd.DataFrame(obs_dict, index=index)
+            df = read_elem(f["obs"])
         print(f"Loaded obs data: {len(df)} rows × {len(df.columns)} columns")
         return df
 
@@ -460,7 +399,8 @@ class AnalysisAgentV2:
                 past_analyses += f"Analysis {analysis_idx+1}: Skipped because the model declined the request.\n\n"
                 continue
 
-        # Clean up resources (IdeaExecutor owns the kernel; ClaudeJupyterExecutor manages Jupyter)
+        # Clean up resources (IdeaExecutor owns a kernel; ClaudeJupyterExecutor's kernel lives in
+        # its MCP server process and ends with each analysis)
         if hasattr(self.executor, "stop_persistent_kernel"):
             self.executor.stop_persistent_kernel()
         import gc

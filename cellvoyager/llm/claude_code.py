@@ -16,12 +16,24 @@ import os
 from cellvoyager.llm.errors import LLMConfigError
 from cellvoyager.llm.spec import ModelSpec, aws_region, ollama_host
 
+# Switches that make Claude Code use a provider other than ANTHROPIC_BASE_URL. The agent
+# inherits this process's environment, so every one of them is blanked unless the spec needs it.
 _PROVIDER_SWITCHES = (
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_MANTLE",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_GATEWAY",
 )
+
+
+def _cleared_switches() -> dict[str, str]:
+    """Blank values for the known provider switches and any other CLAUDE_CODE_USE_* in the
+    environment (newer CLI releases add providers)."""
+    names = set(_PROVIDER_SWITCHES) | {k for k in os.environ if k.startswith("CLAUDE_CODE_USE_")}
+    return {name: "" for name in sorted(names)}
 
 
 def _pin_background_models(env: dict, model: str) -> None:
@@ -29,11 +41,6 @@ def _pin_background_models(env: dict, model: str) -> None:
     non-Anthropic server for a Claude model it doesn't have."""
     env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model
     env["ANTHROPIC_SMALL_FAST_MODEL"] = model  # older CLI releases
-
-
-def _anthropic_root(url: str) -> str:
-    url = url.rstrip("/")
-    return url[: -len("/v1")] if url.endswith("/v1") else url
 
 
 def claude_code_settings(spec: ModelSpec, anthropic_api_key: str | None = None) -> tuple[dict[str, str], str]:
@@ -46,7 +53,7 @@ def claude_code_settings(spec: ModelSpec, anthropic_api_key: str | None = None) 
             "Other models (OpenAI, Amazon Ergo and other non-Claude Bedrock models, OpenAI-compatible "
             "servers) work for hypothesis generation, or for execution with --execution-mode legacy."
         )
-    env: dict[str, str] = {name: "" for name in _PROVIDER_SWITCHES}
+    env: dict[str, str] = _cleared_switches()
 
     if spec.provider == "bedrock":
         env["CLAUDE_CODE_USE_BEDROCK"] = "1"
@@ -69,7 +76,7 @@ def claude_code_settings(spec: ModelSpec, anthropic_api_key: str | None = None) 
             env["AWS_PROFILE"] = ""
         if spec.base_url:
             key = "ANTHROPIC_BEDROCK_MANTLE_BASE_URL" if spec.bedrock_endpoint == "mantle" else "ANTHROPIC_BEDROCK_BASE_URL"
-            env[key] = spec.base_url
+            env[key] = spec.resolved_base_url()  # same URL the hypothesis client uses
         return env, spec.model
 
     if spec.provider == "ollama":
@@ -82,8 +89,10 @@ def claude_code_settings(spec: ModelSpec, anthropic_api_key: str | None = None) 
     # anthropic/<model>
     if anthropic_api_key:
         env["ANTHROPIC_API_KEY"] = anthropic_api_key
+    url = spec.resolved_base_url()  # --base-url or ANTHROPIC_BASE_URL, without a trailing /v1
+    if url:
+        env["ANTHROPIC_BASE_URL"] = url
     if spec.base_url:
-        env["ANTHROPIC_BASE_URL"] = _anthropic_root(spec.base_url)
         if not (anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
             env["ANTHROPIC_AUTH_TOKEN"] = "not-needed"
     if not spec.model.startswith("claude-"):

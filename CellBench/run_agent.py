@@ -1,3 +1,5 @@
+import argparse
+import ast
 import os
 import pandas as pd
 import json
@@ -6,15 +8,33 @@ from dotenv import load_dotenv
 import re
 import pickle
 import numpy as np
-import sys
 from multiprocessing import Pool, cpu_count
 
-import sys
-import json
-import re
+DEFAULT_JUDGE_MODEL = "gpt-4o"  # judge used for the paper's results
+
+# Parsed at import time because worker processes re-import this module and use these globals.
+parser = argparse.ArgumentParser(
+    description="Run the CellVoyager hypothesis/critique agent on CellBench 3 times, then score it with an LLM judge. "
+    "Run from the CellBench directory; calls the OpenAI API directly (needs OPENAI_API_KEY)."
+)
+parser.add_argument("model", help="OpenAI model for the agent, e.g. gpt-4o or o3-mini (the models used in the paper)")
+parser.add_argument(
+    "--data-files",
+    nargs="+",
+    default=[os.path.join("data", "cellbench_50.csv")],
+    help="CellBench CSV file(s) with 'context' and 'analyses_full' columns, concatenated in order "
+    "(default: data/cellbench_50.csv)",
+)
+parser.add_argument(
+    "--judge-model",
+    default=DEFAULT_JUDGE_MODEL,
+    help=f"OpenAI model that judges matches (default: {DEFAULT_JUDGE_MODEL}, as in the paper)",
+)
+args = parser.parse_args()
 
 NUM_RUN = 3
-MODEL = sys.argv[1]
+MODEL = args.model
+JUDGE_MODEL = args.judge_model
 print(f'USING {MODEL}')
 
 
@@ -22,18 +42,18 @@ load_dotenv()
 openai.api_key = os.getenv("OPENAI_API_KEY")
 client = openai.OpenAI()
 
-input_dir = "data"
 output_dir = "responses"
 results_dir = "judged"
+# Results from a non-default judge are kept apart from (and never reuse) the default judge's files.
+judge_suffix = "" if JUDGE_MODEL == DEFAULT_JUDGE_MODEL else f"_judge_{JUDGE_MODEL}"
 
 agent_output_path = os.path.join(output_dir, f"agent_analyses_unconditioned_{MODEL.replace('-', '')}_{{index}}.json")
-data_files = ["gemini_2.5_pro_qa_unconditioned.csv", "gemini_2.5_pro_qa_unconditioned_p2.csv", "gemini_2.5_pro_qa_unconditioned_p3.csv"]
+data_files = args.data_files
 
 dfs = []
-for file_name in data_files:
-    path = os.path.join(input_dir, file_name)
+for path in data_files:
     df = pd.read_csv(path)
-    df['analyses_full'] = df['analyses_full'].apply(eval)
+    df['analyses_full'] = df['analyses_full'].apply(ast.literal_eval)
     dfs.append(df)
 
 # Concatenate and reset index
@@ -111,7 +131,9 @@ def get_response(prompt, system_prompt, use_json=False):
         result = response.choices[0].message.content
         return result
 
-analyses_overview = open(os.path.join(repo_root, "cellvoyager", "prompts", "DeepResearch_Analyses.txt")).read()
+# A frozen copy of cellvoyager/prompts/DeepResearch_Analyses.txt (taken before its scVI and Louvain
+# suggestions were removed), so later edits to the agent's prompt don't change the benchmark.
+analyses_overview = open(os.path.join(repo_root, "CellBench", "prompts", "DeepResearch_Analyses.txt")).read()
 
 first_draft_prompt = f"""
 You will be provided the background/introduction from a research paper.
@@ -221,7 +243,8 @@ def run_single_iteration(run_index):
     print(f"Starting run {run_index+1}/{NUM_RUN}")
     index = run_index + 1
     agent_output_path_run = agent_output_path.format(index=index)
-    
+    os.makedirs(output_dir, exist_ok=True)
+
     # Run agent
     all_agent_analyses = []
     for i, row in df.iterrows():
@@ -257,7 +280,7 @@ def run_single_iteration(run_index):
             json.dump(all_agent_analyses, f, indent=2)
 
     # Run evaluation
-    judge_responses_path = os.path.join(output_dir, f"judge_responses_unconditioned_{MODEL.replace('-', '')}_{index}.json")
+    judge_responses_path = os.path.join(output_dir, f"judge_responses_unconditioned_{MODEL.replace('-', '')}{judge_suffix}_{index}.json")
     if os.path.exists(judge_responses_path):
         with open(judge_responses_path, "r") as f:
             all_judge_responses = json.load(f)
@@ -283,7 +306,7 @@ def run_single_iteration(run_index):
                 }}
                 """
                 response = client.chat.completions.create(
-                    model="gpt-4o",
+                    model=JUDGE_MODEL,
                     messages=[
                         {"role": "user", "content": prompt}
                     ],
@@ -308,8 +331,11 @@ def run_single_iteration(run_index):
     
     df_eval['num_match'] = df_eval['parsed_judge_response'].apply(validate_judge_response)
     num_per_paper = df_eval['parsed_judge_response'].apply(lambda x: len(x) if isinstance(x, list) else 0)
-    
-    micro_avg = (df_eval['num_match'] / num_per_paper).mean() if num_per_paper.sum() > 0 else 0
+
+    # Naming note: "micro_avg" here is the mean of the per-paper match ratios, which is usually
+    # called a macro-average, and "macro_avg" is total matches / total analyses, usually called a
+    # micro-average. The names (and output keys) are kept as they are for consistency with the paper.
+    micro_avg =(df_eval['num_match'] / num_per_paper).mean() if num_per_paper.sum() > 0 else 0
     macro_avg = df_eval['num_match'].sum() / num_per_paper.sum() if num_per_paper.sum() > 0 else 0
 
     print(f"Run {index} - Micro average: {micro_avg}, Macro average: {macro_avg}")
@@ -329,7 +355,7 @@ if __name__ == '__main__':
 
     #### SAVE RESULTS #####
     os.makedirs(results_dir, exist_ok=True)
-    with open(os.path.join(results_dir, f"agent_grades_unconditioned_{MODEL}.pkl"), "wb") as f:
+    with open(os.path.join(results_dir, f"agent_grades_unconditioned_{MODEL}{judge_suffix}.pkl"), "wb") as f:
         results_dict = {
             "micro_averages": micro_averages,
             "macro_averages": macro_averages,

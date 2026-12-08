@@ -7,23 +7,23 @@ __pycache__/
 *.pyc
 *.egg-info/
 .pytest_cache/
+.venv/
 
-# Environment
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment and local settings
 .env
+.claude/settings.local.json
 
-# Data files
-example/covid19_slim.h5ad
-example/covid19.h5ad
+# Data files: datasets are downloaded (e.g. example/covid19.h5ad, see README), never committed
+*.h5ad
 
 # Runtime directories
 gui_uploads/
 outputs/
 logs/
-logs_successRate/
-jobs_files/
 
-# Legacy / internal
-run_agent.sh
-CellBench_2/
-caseStudies_paperSummaries/
-website/
+# CellBench outputs
+CellBench/responses/
+CellBench/judged/

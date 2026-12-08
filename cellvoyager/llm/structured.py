@@ -24,25 +24,55 @@ T = TypeVar("T", bound=BaseModel)
 _FENCE = re.compile(r"^\s*```(?:json|JSON)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
 
 
-def strict_json_schema(schema: type[BaseModel]) -> dict:
+# JSON Schema keywords whose value is a map of subschemas, a list of subschemas, or one subschema.
+# Everything else in a schema node is a plain keyword, so a property *named* "title" or
+# "default" is never mistaken for one.
+_SUBSCHEMA_MAPS = ("properties", "$defs", "definitions", "patternProperties", "dependentSchemas")
+_SUBSCHEMA_LISTS = ("anyOf", "oneOf", "allOf", "prefixItems")
+_SUBSCHEMA_VALUES = ("items", "additionalProperties", "not", "contains", "if", "then", "else")
+
+# Validation keywords that structured-output APIs reject (Anthropic, Bedrock, OpenAI strict mode).
+# With api=True they move into the description, as the provider SDKs do, so the model still sees them.
+_API_UNSUPPORTED = (
+    "minLength", "maxLength", "pattern", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "multipleOf", "maxItems", "uniqueItems", "minProperties", "maxProperties",
+)
+
+
+def strict_json_schema(schema: type[BaseModel], *, api: bool = False) -> dict:
     """A JSON schema where every object lists all properties as required and
     sets additionalProperties: false, with defaults and titles removed.
-    This is the subset accepted by OpenAI strict mode, Anthropic and Bedrock."""
+    This is the subset accepted by OpenAI strict mode, Anthropic and Bedrock.
+
+    api=True also moves validation keywords those APIs reject (minLength, maximum, ...)
+    into the description."""
     raw = copy.deepcopy(schema.model_json_schema())
 
     def walk(node):
-        if isinstance(node, dict):
-            node.pop("default", None)
-            node.pop("title", None)
-            if node.get("type") == "object" or "properties" in node:
-                props = node.get("properties", {})
-                node["required"] = list(props.keys())
-                node["additionalProperties"] = False
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, list):
-            for v in node:
-                walk(v)
+        if not isinstance(node, dict):
+            return
+        node.pop("default", None)
+        node.pop("title", None)
+        if api:
+            moved = {k: node.pop(k) for k in _API_UNSUPPORTED if k in node}
+            if isinstance(node.get("minItems"), int) and node["minItems"] > 1:
+                moved["minItems"] = node.pop("minItems")
+            if moved:
+                note = "{" + ", ".join(f"{k}: {v}" for k, v in moved.items()) + "}"
+                node["description"] = (node["description"] + "\n\n" if node.get("description") else "") + note
+        for key in _SUBSCHEMA_MAPS:
+            if isinstance(node.get(key), dict):
+                for sub in node[key].values():
+                    walk(sub)
+        for key in _SUBSCHEMA_LISTS:
+            if isinstance(node.get(key), list):
+                for sub in node[key]:
+                    walk(sub)
+        for key in _SUBSCHEMA_VALUES:
+            walk(node.get(key))
+        if node.get("type") == "object" or "properties" in node:
+            node["required"] = list(node.get("properties", {}).keys())
+            node["additionalProperties"] = False
 
     walk(raw)
     return raw
@@ -100,16 +130,42 @@ def complete_via_prompt(
             return parse_into(schema, text)
         except (ValueError, ValidationError) as e:
             last_error = e
-            convo = convo + [
-                {"role": "assistant", "content": text or ""},
-                {
-                    "role": "user",
-                    "content": (
-                        f"That reply was not valid against the schema: {e}\n"
-                        "Reply again with only the corrected JSON object."
-                    ),
-                },
-            ]
+            if text and text.strip():
+                convo = convo + [
+                    {"role": "assistant", "content": text},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"That reply was not valid against the schema: {e}\n"
+                            "Reply again with only the corrected JSON object."
+                        ),
+                    },
+                ]
+            else:
+                # No text to show the model. An empty assistant turn is rejected by some APIs,
+                # so add the reminder to the last user turn instead.
+                convo = _with_note(convo, _EMPTY_REPLY_NOTE)
     raise StructuredOutputError(
         f"{client.spec.id} did not return valid {schema.__name__} JSON after {retries + 1} attempts: {last_error}"
     )
+
+
+_EMPTY_REPLY_NOTE = "(Your previous reply was empty. Reply with only the JSON object described above.)"
+
+
+def _with_note(messages: list[dict], note: str) -> list[dict]:
+    """messages with `note` added to the last user turn (or as a new user turn)."""
+    if not messages or messages[-1].get("role") != "user":
+        return messages + [{"role": "user", "content": note}]
+    last = dict(messages[-1])
+    content = last.get("content")
+    if isinstance(content, str):
+        if content.endswith(note):
+            return messages
+        last["content"] = (content + "\n\n" if content else "") + note
+    else:
+        parts = list(content or [])
+        if parts and parts[-1].get("type") == "text" and parts[-1].get("text") == note:
+            return messages
+        last["content"] = parts + [{"type": "text", "text": note}]
+    return messages[:-1] + [last]

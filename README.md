@@ -2,17 +2,16 @@
 <img src="gui/assets/logo.jpeg" alt="CellVoyager Logo" width="700">
 </div>
 
-# Demo
-To try out the CellVoyager UI, check out the [CellVoyager demo](https://cellvoyager.org).
+CellVoyager is an AI agent that explores single-cell RNA-seq datasets. Given an AnnData (`.h5ad`) file and a summary of the study behind it, it proposes hypotheses and new analyses, runs them step by step as Jupyter notebooks, and interprets the results. You can steer it interactively as it goes.
 
-*Note: because of memory constraints, this uses a pre-loaded dataset + dataset summary (the one used for the COVID-19 case study).*
+This is a fork of [zou-group/CellVoyager](https://github.com/zou-group/CellVoyager) with multi-provider LLM support (OpenAI, Anthropic, AWS Bedrock, Ollama and compatible endpoints).
 
 # Installation
 
 Clone the repository and create the conda environment:
 
 ```bash
-git clone https://github.com/zou-group/CellVoyager.git
+git clone https://github.com/FredHutch/CellVoyager.git
 cd CellVoyager
 conda env create -f environment.yml
 conda activate CellVoyager
@@ -25,6 +24,12 @@ ANTHROPIC_API_KEY=sk-ant-xxxxxxxxxxxxx
 OPENAI_API_KEY=sk-xxxxxxxxxxxxx
 ```
 
+To run the test suite (it doesn't call any model APIs, so no keys are needed):
+
+```bash
+pytest tests
+```
+
 # Models and providers
 
 CellVoyager uses a model for several roles. Each one is set with a `provider/model` string:
@@ -32,8 +37,8 @@ CellVoyager uses a model for several roles. Each one is set with a `provider/mod
 | Role | CLI flag | Default |
 |---|---|---|
 | Hypothesis generation and critique | `--model-name` (`--base-url`) | `anthropic/claude-sonnet-5-5` |
-| Code execution | `--execution-model` (`--execution-base-url`) | the hypothesis model if it can drive the execution agent, else `anthropic/claude-sonnet-5-5` |
-| DeepResearch background (`--deepresearch`) | `--research-model` | the hypothesis model if it's on the OpenAI or Anthropic API, else `openai/gpt-6.2-astra` or `anthropic/claude-sonnet-5-5`, depending on which key is set |
+| Code execution | `--execution-model` (`--execution-base-url`) | the hypothesis model if it can drive the execution agent (always, with `--execution-mode legacy`); otherwise Claude Sonnet 5.5: on Bedrock (`bedrock/<prefix>.anthropic.claude-sonnet-5-5`, with the hypothesis model's region prefix, or one derived from `AWS_REGION`) for a Bedrock hypothesis model, else `anthropic/claude-sonnet-5-5` |
+| DeepResearch background (`--deepresearch`) | `--research-model` | `$DEEP_RESEARCH_MODEL` if set; else the hypothesis model if it's on the Anthropic API; else `openai/gpt-6.2-astra` if the hypothesis model is on the OpenAI API or `OPENAI_API_KEY` is set; else `anthropic/claude-sonnet-5-5` if an Anthropic key is set; otherwise the step is skipped |
 | Progress summaries and notebook chat in the GUI | `--utility-model` | the hypothesis model |
 
 | Provider prefix | What it talks to | Configuration |
@@ -41,11 +46,11 @@ CellVoyager uses a model for several roles. Each one is set with a `provider/mod
 | `anthropic/` | Claude API (Messages API), or any Anthropic-compatible server | `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`), optional `ANTHROPIC_BASE_URL` |
 | `openai/` | OpenAI API (Responses API) | `OPENAI_API_KEY`, optional `OPENAI_BASE_URL` |
 | `bedrock/` | Amazon Bedrock. `anthropic.claude-*` IDs use Claude in Amazon Bedrock (bedrock-mantle). Every other ID, such as the `us.`/`global.` inference profiles for Claude and Amazon Ergo, or an ARN, uses the Converse API | Standard AWS credentials (`AWS_PROFILE`, SSO, access keys, instance roles) or `AWS_BEARER_TOKEN_BEDROCK`; `AWS_REGION` |
-| `ollama/` | Ollama (local or Ollama cloud models) | `OLLAMA_HOST` (default `http://localhost:11434`) |
-| `moonshot/` | Moonshot / Kimi | `MOONSHOT_API_KEY` |
+| `ollama/` | Ollama (local or Ollama cloud models) | `OLLAMA_HOST` (default `http://localhost:11434`), optional `OLLAMA_API_KEY` (for ollama.com) |
+| `moonshot/` | Moonshot / Kimi | `MOONSHOT_API_KEY`, optional `MOONSHOT_BASE_URL` |
 | `openai-compatible/` | Any OpenAI-compatible server: vLLM, LM Studio, llama.cpp, LiteLLM proxy, OpenRouter, Azure OpenAI v1, ... | `OPENAI_COMPATIBLE_BASE_URL`, optional `OPENAI_COMPATIBLE_API_KEY` |
 
-Bare names still work: `claude-*` means `anthropic/`, `gpt-*` and `o*` mean `openai/`, `kimi-*` means `moonshot/`, and Bedrock model IDs mean `bedrock/`.
+Bare names still work: `claude-*` → anthropic, `gpt-*`/`chatgpt-*`/`o1*`/`o3*`/`o4*` → openai, `kimi-*`/`moonshot-*` → moonshot, Bedrock model IDs → bedrock.
 
 ### AWS credentials for Bedrock
 
@@ -64,13 +69,26 @@ If more than one is set, the first match in the table wins: an API key beats env
 
 Before a run starts, CellVoyager prints which credentials it will use and checks them with a free STS `GetCallerIdentity` call. An expired SSO login, expired temporary keys, revoked keys or a missing profile are reported with the fix instead of failing mid-run. API keys can only be used against Bedrock itself, so they are checked by the first model call. SSO and assumed-role credentials are refreshed automatically during long runs. Temporary keys in environment variables or `~/.aws/credentials` can't be refreshed, so make sure they outlast the run.
 
-The execution agent (the default `claude` execution mode) runs on the Claude Agent SDK, so it needs an endpoint that speaks the Anthropic Messages API: `anthropic/...` (including an Anthropic-compatible server via `--execution-base-url`), `bedrock/<Claude model ID>`, or `ollama/<model>` (Ollama 0.14 or later). For models that only speak the OpenAI API, use `--execution-mode legacy`, which works with every provider. Its plot interpretation step sends images to the execution model; with a text-only model such as Amazon Ergo it interprets the text output instead.
+The execution agent (the default `claude` execution mode) runs on the Claude Agent SDK, so it needs an endpoint that speaks the Anthropic Messages API: `anthropic/...` (including an Anthropic-compatible server via `--execution-base-url`), `bedrock/<Claude model ID>`, or `ollama/<model>` (Ollama 0.14 or later). For models that only speak the OpenAI API, use `--execution-mode legacy` (CLI only; the GUI always uses the Claude execution agent), which works with every provider. Its plot interpretation step sends images to the execution model; with a text-only model such as Amazon Ergo it interprets the text output instead.
 
 The DeepResearch step uses the provider's built-in web search tool, so it needs the OpenAI or Anthropic API. On other providers it is skipped with a warning.
 
 Structured output uses each provider's native JSON-schema mode. If an endpoint doesn't support it (some local servers), CellVoyager asks for JSON in the prompt, validates it, and retries.
 
-Optional environment settings: `CELLVOYAGER_MAX_OUTPUT_TOKENS` (default 16000 for Claude models), `CELLVOYAGER_REASONING_EFFORT` (e.g. `low`, `medium`, `high`), `CELLVOYAGER_LLM_TIMEOUT` (seconds, default 600). On the Claude API, refusal fallbacks are on for Opus 5.5, Sonnet 5.5 and the Fable 5.1/5.2 models: the API retries a declined request on a fallback model. Set `CELLVOYAGER_ANTHROPIC_FALLBACKS=0` to turn this off.
+Optional environment settings:
+
+| Variable | Effect |
+|---|---|
+| `CELLVOYAGER_MAX_OUTPUT_TOKENS` | Output token limit per model call (default 16000 for Claude models) |
+| `CELLVOYAGER_REASONING_EFFORT` | Reasoning effort, e.g. `low`, `medium`, `high` |
+| `CELLVOYAGER_LLM_TIMEOUT` | Timeout per model call in seconds (default 600) |
+| `DEEP_RESEARCH_MODEL` | Model for the DeepResearch step when `--research-model` isn't given |
+| `CELLVOYAGER_RESEARCH_EFFORT` | Reasoning effort for the DeepResearch step on OpenAI reasoning models (default `high`) |
+| `CELLVOYAGER_OPENAI_API` | `responses` or `chat`: which API to use with OpenAI-style endpoints (default: the Responses API on the public OpenAI API, Chat Completions on other servers) |
+| `CELLVOYAGER_CLAUDE_SETTING_SOURCES` | The execution agent ignores your personal Claude Code settings unless this is set, e.g. `user,project` |
+| `CELLVOYAGER_ANTHROPIC_FALLBACKS` | Set to `0` to turn off refusal fallbacks (below) |
+
+On the Claude API, refusal fallbacks are on for Opus 5.5, Opus 5, Sonnet 5.5 and the Fable 5.1/5.2 models: the API retries a declined request on a fallback model.
 
 ## Examples
 
@@ -133,9 +151,11 @@ python run_cellvoyager.py --execution-model anthropic/claude-sonnet-5-5 \
 streamlit run gui/app.py
 ```
 
-This opens a browser-based interface where you can upload datasets, configure settings, and monitor analyses in real time. 
+This opens a browser-based interface where you can upload datasets, configure settings, and monitor analyses in real time.
 
-It also simulatenously builds a Jupyter notebook in your `outputs/` folder.
+It also simultaneously builds a Jupyter notebook in your `outputs/` folder. Uploaded datasets are saved under `gui_uploads/` (one folder per upload; delete old ones when you no longer need them). Notebook HTML output and chat replies are sanitized before display, so scripts, iframes and `<style>` blocks in them are not rendered.
+
+The GUI always uses the Claude execution agent, so the execution model needs an Anthropic-compatible endpoint (see [Models and providers](#models-and-providers)). To use a model that only speaks the OpenAI API, run the CLI with `--execution-mode legacy`.
 
 ### GUI Home Screen
 
@@ -144,19 +164,20 @@ It also simulatenously builds a Jupyter notebook in your `outputs/` folder.
 
 | Input | Description |
 |---|---|
-| Dataset | Drag and drop a .h5ad AnnData file from your computer |
-| Dataset Summary | A summary for the dataset you are inputting (e.g. which diseases, tissues, etc. are in the dataset) |
+| Dataset | Drag and drop a `.h5ad` AnnData file from your computer |
+| Context | How you give the agent its context: enter the fields below, or upload one `.txt`/`.md` file holding the dataset summary, past analyses, focus directions and background |
+| Dataset Summary | A summary for the dataset you are inputting (e.g. which diseases, tissues, etc. are in the dataset). Required when you enter the fields |
 | Past Analyses Tried | Any analyses that you've already conducted and want the agent to build on top of |
-| Directions to Focus On | Guides the agent on which general topics you want to explor (e.g. IL-17 pathway genes) |
+| Directions to Focus On | Guides the agent on which general topics you want to explore (e.g. IL-17 pathway genes) |
 | Additional Biological Background | Any biological background you think would benefit the agent |
 | Analysis Name | The name under which your analysis will be saved in the `outputs/` folder |
 | Analyses | How many analyses you want the agent to conduct |
 | Max steps per analysis | Maximum number of steps for each analysis (can always extend during the analysis if needed) |
-| Interactive mode | Pauses at every N steps (specified below the checkbox) for user feedback; recommended to have on |
-| Notify | Plays a notification sound when the agent is ready for user feedback |
+| Interactive mode | Pauses every N steps (set with "Intervene every N steps" below the checkbox) for your feedback; recommended to have on. When it's off, the run doesn't pause at all, not even between analyses; the Stop Analysis button still pauses it |
+| Notify when ready for feedback | Plays a notification sound when the agent pauses for your feedback. Shown only when Interactive mode is on |
 | DeepResearch | Runs a web-search research step (OpenAI or Anthropic API) for extra biological background before idea generation |
 | Hypothesis generation model | Model for hypothesis generation and critique. Pick a preset or enter any `provider/model` string (see [Models and providers](#models-and-providers)) |
-| Execution model | Model that runs the analysis in the notebook. "Same as hypothesis model" by default; needs an Anthropic-compatible endpoint (`anthropic/`, `bedrock/` Claude, `ollama/`) |
+| Execution model | Model that runs the analysis in the notebook. "Same as hypothesis model" by default (Claude Sonnet 5.5 when the hypothesis model can't drive the execution agent). Needs an Anthropic-compatible endpoint (`anthropic/`, `bedrock/` Claude, `ollama/`); for OpenAI-only models use the CLI with `--execution-mode legacy` |
 | Endpoints and extra models | Optional base URLs for the hypothesis and execution models, and the DeepResearch model |
 
 ### GUI Interactive Screen
@@ -166,8 +187,10 @@ It also simulatenously builds a Jupyter notebook in your `outputs/` folder.
 
 | Input | Description |
 |---|---|
+| Stop Analysis | Shown while the agent is running. Pauses the analysis at the next safe point so you can give feedback, edit or finish it, then continue from there |
 | Feedback for the agent | Any feedback you want to give the agent for its next N steps |
 | Continue Analysis | Continues the analysis with any provided feedback |
+| Continue to Next Analysis | Shown when the run pauses between analyses. Starts the next analysis (Continue Analysis keeps extending the current one instead) |
 | Edit Analysis | Lets you edit, insert, and run code cells. Ideal for manually extending/exploring an agent's analysis |
 | Finish Analysis | Instructs the agent to wrap up the analysis and summarize its findings |
 | Chat with Agent | Live chatbox (one for each analysis) with the agent |
@@ -183,37 +206,49 @@ python run_cellvoyager.py --h5ad-path PATH_TO_H5AD_DATASET \
 
 | Argument | Description |
 |---|---|
-| `--h5ad-path` | Path to the anndata `.h5ad` file |
-| `--paper-path` | Path to a `.txt` file containing a summary of the paper / biological context |
+| `--h5ad-path` | Path to the anndata `.h5ad` file (default: `example/covid19.h5ad`) |
+| `--paper-path` | Path to a `.txt` file containing a summary of the paper / biological context (default: `example/covid19_summary.txt`; see [Example](#example) for how to write one) |
 | `--analysis-name` | Name for the analysis output directory |
-| `--execution-mode` | `claude` (default) or `legacy` |
+| `--execution-mode` | `claude` (default; the Claude execution agent) or `legacy` (works with every provider) |
 | `--model-name` | Hypothesis-generation model as `provider/model` (default: `anthropic/claude-sonnet-5-5`) |
 | `--execution-model` | Execution model (default: the hypothesis model when it qualifies) |
 | `--base-url`, `--execution-base-url` | Endpoint overrides for the hypothesis and execution models |
 | `--research-model`, `--utility-model` | Models for DeepResearch and for GUI summaries/chat |
 | `--num-analyses` | Number of analyses to run (default: 1) |
-| `--max-iterations` | Max iterations per analysis (default: 8) |
-| `--interactive` | Pause after each step so you can edit the notebook in Jupyter |
+| `--max-iterations` | Max iterations (steps) per analysis (default: 8) |
+| `--max-turns N` | Maximum Claude agent turns per analysis (default: derived from `--max-iterations`) |
+| `--max-fix-attempts` | Maximum attempts to fix a step that fails (default: 3; legacy execution mode) |
+| `--deepresearch` | Run the DeepResearch web-search step (OpenAI or Anthropic API) for extra biological background before generating ideas |
+| `--no-self-critique` | Skip the critique-and-revise step for analysis plans |
+| `--no-vlm` | Don't use figures: analyses print text results only, and are interpreted from text |
+| `--interactive` | Pause every N steps (`--intervene-every N`) for feedback in the terminal; you can edit the notebook in `outputs/<run>/` between steps. It also pauses between analyses: press Enter (optionally with feedback) to continue, `/extend [note]` to keep working on the current analysis, or `/stop` to end the run. Claude execution mode only. |
+| `--intervene-every N` | With `--interactive`, how many steps between pauses (default: 1; Claude execution mode only) |
 
 Run `python run_cellvoyager.py --help` for the full list of options.
 
-The agent will work in a live Jupyter notebook and the user can interact with the agent via the terminal (if `--interactive` is enabled).
+The agent builds a Jupyter notebook in `outputs/<run>/` and updates it as each step runs. The execution agent's full transcript is written to `outputs/<run>/claude_execution.log`, and `outputs/<run>/.run_status.json` records the exit status. If one analysis fails (for example by reaching `--max-turns`), its partial notebook is kept and the run continues with the next analysis.
 
 # Example
 
 We use the COVID-19 case study from [Wilk et al. 2020](https://www.nature.com/articles/s41591-020-0944-y).
 
-Download the `.h5ad` object:
+Download the `.h5ad` object (about 1.7 GB):
 
 ```bash
 curl -o example/covid19.h5ad "https://hosted-matrices-prod.s3-us-west-2.amazonaws.com/Single_cell_atlas_of_peripheral_immune_response_to_SARS_CoV_2_infection-25/Single_cell_atlas_of_peripheral_immune_response_to_SARS_CoV_2_infection.h5ad"
 ```
 
-Then either run the GUI and drag the dataset into it or run it with `python run_cellvoyager.py`
+Then either run the GUI and drag the dataset into it, or run `python run_cellvoyager.py` from the repository root; with no arguments it uses `example/covid19.h5ad` and `example/covid19_summary.txt`.
+
+To write a context file (`--paper-path`) for your own dataset from a paper, use [`cellvoyager/prompts/summarization.txt`](cellvoyager/prompts/summarization.txt) as a template: replace `{paper_txt}` with the paper's text and give it to an LLM. It asks for a six-paragraph summary with "Biological background", "Paper's computational analyses" and "Paper's dataset description" sections; `example/covid19_summary.txt` follows that format.
 
 # CellBench
 
-To run base LLMs (gpt-4o, o3-mini) 3x on CellBench:
+CellBench is the benchmark from the CellVoyager paper: given the background of a published single-cell study, propose the analyses the paper most likely ran; an LLM judge then counts how many match the paper's actual analyses. `CellBench/data/cellbench_50.csv` holds the 50 papers.
+
+The scripts call the OpenAI API directly, so they need `OPENAI_API_KEY` (in your shell or `.env`). The paper used `gpt-4o` and `o3-mini`. `o3-mini` was retired on 2026-10-23, and `gpt-4o` (also the judge model) is scheduled to shut down on 2027-01-14, so exact reproduction of the paper's numbers depends on models that are retired or about to be. Other models can be passed with the arguments below, but the results are then a new measurement rather than a reproduction.
+
+To run base LLMs 3x on CellBench and judge them:
 
 ```
 cd CellBench
@@ -221,11 +256,17 @@ python run_base_llm.py
 python run_llm_judge.py
 ```
 
-To run agent 3x on CellBench:
+To run the agent 3x on CellBench:
 
 ```
 cd CellBench
-python run_agent.py {gpt-4o|o3-mini}
+python run_agent.py gpt-4o
 ```
 
-Metrics should be printed to stdout and saved in the `responses` and `judged` dirs.
+| Script | Arguments |
+|---|---|
+| `run_base_llm.py` | `--models M [M ...]`: OpenAI models to run (default: `gpt-4o o3-mini`) |
+| `run_llm_judge.py` | `--models M [M ...]`: models whose responses to judge (default: `gpt-4o o3-mini`); `--judge-model` (default: `gpt-4o`) |
+| `run_agent.py` | `MODEL` (required): OpenAI model for the agent, e.g. `gpt-4o`; `--data-files F [F ...]`: CellBench CSV files with `context` and `analyses_full` columns (default: `data/cellbench_50.csv`); `--judge-model` (default: `gpt-4o`) |
+
+Metrics are printed to stdout and saved in the `responses` and `judged` dirs (results from a non-default judge model get their own file names). `run_agent.py` uses a frozen copy of the agent's analysis overview prompt, `CellBench/prompts/DeepResearch_Analyses.txt`, so later prompt changes don't change the benchmark. Note that the metric printed as "micro average" is the mean of per-paper match rates (usually called a macro-average) and "macro average" is total matches / total analyses (usually called a micro-average); the names are kept for consistency with the paper.

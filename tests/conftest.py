@@ -12,23 +12,28 @@ _PROVIDER_ENV = [
     "OPENAI_COMPATIBLE_API_KEY", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_BEARER_TOKEN_BEDROCK",
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "DEEP_RESEARCH_MODEL",
     "CELLVOYAGER_MAX_OUTPUT_TOKENS", "CELLVOYAGER_REASONING_EFFORT", "CELLVOYAGER_OPENAI_API",
-    "CELLVOYAGER_ANTHROPIC_FALLBACKS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_MANTLE",
+    "CELLVOYAGER_ANTHROPIC_FALLBACKS", "CELLVOYAGER_LLM_TIMEOUT", "CELLVOYAGER_RESEARCH_EFFORT",
+    "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
 ]
 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch, tmp_path):
     """Isolate tests from the developer's real credentials and endpoints."""
+    import os
+
     for name in _PROVIDER_ENV:
+        monkeypatch.delenv(name, raising=False)
+    for name in [k for k in os.environ if k.startswith("CLAUDE_CODE_USE_")]:  # Claude Code provider switches
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))  # no ~/.aws, no ~/.config/anthropic
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "aws_config"))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "aws_credentials"))
-    from cellvoyager.llm import base
+    from cellvoyager.llm import clear_client_cache
 
-    base._CACHE.clear()
+    clear_client_cache()
     yield
-    base._CACHE.clear()
+    clear_client_cache()
 
 
 class Recorder:

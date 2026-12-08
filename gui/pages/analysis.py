@@ -2,7 +2,6 @@
 Analysis page — running/pause/notebook viewer. Reached via st.switch_page when Run is clicked.
 No home content (Settings, Paper) is ever rendered here.
 """
-import html
 import json
 import sys
 import time
@@ -16,6 +15,9 @@ if _project_root not in sys.path:
 import streamlit as st
 
 import gui.common as g
+
+# Per-session defaults (a reload or a new browser session starts with empty state)
+g.init_session_state()
 
 if not st.session_state.get("run_output_dir"):
     # Restore from last run file if session was reset (e.g. after completion transition)
@@ -359,13 +361,12 @@ st.markdown("""
 
 def _install_continue_scroll_restore() -> None:
     """Preserve scroll position when Continue triggers a rerun."""
-    st.components.v1.html(
+    g._run_js(
         """
         <script>
         (function () {
           try {
-            const p = window.parent;
-            if (!p) return;
+            const p = window;
             const KEY_Y = "cellvoyager_scroll_y";
             const KEY_RESTORE = "cellvoyager_scroll_restore";
 
@@ -416,24 +417,25 @@ def _install_continue_scroll_restore() -> None:
             wireButtons();
             const root = p.document.querySelector("section.main") || p.document.body;
             if (!root) return;
-            const observer = new p.MutationObserver(() => wireButtons());
-            observer.observe(root, { childList: true, subtree: true });
+            // Scripts now run in the page itself: keep a single observer across re-mounts
+            if (p._cvContinueScrollObserver) p._cvContinueScrollObserver.disconnect();
+            p._cvContinueScrollObserver = new p.MutationObserver(() => wireButtons());
+            p._cvContinueScrollObserver.observe(root, { childList: true, subtree: true });
           } catch (e) {}
         })();
         </script>
-        """,
-        height=0,
+        """
     )
 
 
 _install_continue_scroll_restore()
 
 # Wire click-to-collapse on cell outputs (event delegation, runs once)
-st.components.v1.html("""
+g._run_js("""
 <script>
 (function () {
   try {
-    const p = window.parent;
+    const p = window;
     if (p._cvOutputClickWired) return;
     p._cvOutputClickWired = true;
     let _mdX = 0, _mdY = 0;
@@ -449,7 +451,7 @@ st.components.v1.html("""
   } catch (e) {}
 })();
 </script>
-""", height=0)
+""")
 
 run_output_dir = st.session_state.get("run_output_dir")
 pause_request_path = g._pause_request_path()
@@ -463,21 +465,22 @@ is_stop_pending = bool(
     and not is_paused_now
 )
 # Compute pause_id here so the sidebar can share the feedback widget key with the main area
-pause_id = (
-    f"paused_{pause_request_path.stat().st_mtime}"
-    if pause_request_path and pause_request_path.exists()
-    else "no_pause"
-)
+try:
+    pause_id = f"paused_{pause_request_path.stat().st_mtime}" if pause_request_path else "no_pause"
+except OSError:
+    pause_id = "no_pause"
 
-# Determine whether the current pause is a between-analysis pause (agent summary starts with ✅)
-_is_between_pause = False
-if is_paused_now and run_output_dir:
-    _sbp = Path(run_output_dir) / g._AGENT_SUMMARY_FILE
-    try:
-        if _sbp.exists():
-            _is_between_pause = _sbp.read_text(encoding="utf-8").startswith("✅")
-    except Exception:
-        pass
+# Between-analyses pause (the agent is between analyses; no kernel) vs. a pause inside an
+# analysis — decided only by the pause request's "kind".
+_pause_request = g._read_pause_request(pause_request_path) if is_paused_now else None
+_is_between_pause = bool(_pause_request and _pause_request[1] == "between")
+
+# Sidebar action flags belong to the pause they were clicked in; never let them leak into a later one
+_SB_FLAGS = ("_sb_continue", "_sb_edit", "_sb_finish", "_sb_next_analysis")
+if st.session_state.get("_sb_pause_id") != pause_id:
+    for _k in _SB_FLAGS:
+        st.session_state.pop(_k, None)
+    st.session_state["_sb_pause_id"] = pause_id
 
 # Sidebar: logo + Stop / Finish only
 SIDEBAR_LOGO = g.ROOT / "gui" / "assets" / "logo.jpeg"
@@ -520,7 +523,7 @@ with st.sidebar:
     if g._has_live_run():
         st.session_state.pop("_resume_restoring", None)  # clear transitional restoring state
         if is_paused_now:
-            _action_pending = any(st.session_state.get(k) for k in ["_sb_continue", "_sb_edit", "_sb_finish", "_sb_next_analysis"])
+            _action_pending = any(st.session_state.get(k) for k in _SB_FLAGS)
             if _action_pending:
                 st.caption("Processing...")
             else:
@@ -554,10 +557,12 @@ with st.sidebar:
                     if st.button("Continue Analysis", type="primary", width="stretch"):
                         st.session_state["_sb_continue"] = True
                     st.caption("Continues the analysis with the provided feedback (if any)")
-                st.markdown('<div style="margin-bottom:0.6rem"></div>', unsafe_allow_html=True)
-                if st.button("Edit Analysis", width="stretch"):
-                    st.session_state["_sb_edit"] = True
-                st.caption("Lets you add and run your own code as well as edit any existing code/text")
+                if not _is_between_pause:
+                    # No kernel between analyses, so no editing/running cells there
+                    st.markdown('<div style="margin-bottom:0.6rem"></div>', unsafe_allow_html=True)
+                    if st.button("Edit Analysis", width="stretch"):
+                        st.session_state["_sb_edit"] = True
+                    st.caption("Lets you add and run your own code as well as edit any existing code/text")
                 st.markdown('<div style="margin-bottom:0.6rem"></div>', unsafe_allow_html=True)
                 if st.button("Finish Analysis", width="stretch"):
                     st.session_state["_sb_finish"] = True
@@ -605,32 +610,20 @@ with st.sidebar:
 # Main: running / pause / notebook viewer
 # If run was started but process is dead (e.g. finished, or server restarted), transition to completed view
 if st.session_state.run_started and not g._has_live_run():
+    _ended_proc = st.session_state.get("run_proc")
     st.session_state.run_proc = None
     st.session_state.run_pid = None
     st.session_state.run_started = False
     st.session_state.run_thread_started = False
     st.session_state.pop("_active_run_tab", None)
+    st.session_state.pop("_resume_analysis_idx", None)
+    st.session_state.pop("_resume_restoring", None)
     if st.session_state.run_output_dir:
         out_dir = Path(st.session_state.run_output_dir)
         if out_dir.exists():
             (out_dir / g._RUN_PID_FILE).unlink(missing_ok=True)
-            # Restore intervene_every if we had overridden it for run-to-completion
-            cfg_path = out_dir / g._RUN_CONFIG_FILE
-            if cfg_path.exists():
-                try:
-                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                    if "intervene_every_restore" in cfg:
-                        cfg["intervene_every"] = cfg.pop("intervene_every_restore", 1)
-                        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-                except Exception:
-                    pass
-            # Restore error state if we lost it (e.g. page refresh after crash)
-            error_file = out_dir / g._RUN_ERROR_FILE
-            if error_file.exists() and not st.session_state.get("run_error"):
-                try:
-                    st.session_state["run_error"] = error_file.read_text(encoding="utf-8").strip()
-                except Exception:
-                    pass
+            # Completed vs crashed: the Popen exit code if we have it, else .run_status.json
+            g._record_run_exit(out_dir, _ended_proc)
     st.rerun()
 
 @st.fragment(run_every=1)
@@ -647,16 +640,18 @@ def _running_view():
         st.rerun()
         return
 
-    stop_request_path = (Path(run_output_dir) / g._STOP_REQUEST_FILE) if run_output_dir else None
-    _is_stop_pending = bool(stop_request_path and stop_request_path.exists())
-
     with st.container():
         st.markdown("---")
         with st.expander("📋 Output log", expanded=False):
             st.text_area("Log", value=output_text, height=200, disabled=True, label_visibility="collapsed")
         st.markdown('<div class="cv-notebooks-title">Notebooks</div>', unsafe_allow_html=True)
         num_total = st.session_state.get("run_num_analyses", 1)
-        completed, current = g._parse_run_progress(output_text) if num_total > 1 else (0, 1)
+        _resume_idx = st.session_state.get("_resume_analysis_idx")
+        if num_total > 1 and _resume_idx:
+            # A resume run works on one existing analysis and logs no per-analysis progress
+            completed, current = 0, int(_resume_idx)
+        else:
+            completed, current = g._parse_run_progress(output_text) if num_total > 1 else (0, 1)
         if num_total > 1:
             analyses = g._collect_notebooks_by_analysis(run_output_dir, num_total)
             tab_labels = [f"Analysis {i}" + (" ✓" if nb and i <= completed else " ●" if nb and i == current else "") for i, nb in analyses]
@@ -666,12 +661,12 @@ def _running_view():
             if _target_tab is None:
                 _target_tab = current - 1
             if _target_tab > 0:
-                st.components.v1.html(f"""<script>
+                g._run_js(f"""<script>
 (function() {{
   var idx = {_target_tab};
-  var p = window.parent || window;
+  var p = window;
   function clickTab() {{
-    var tabs = p.document.querySelectorAll('[data-testid="stTabs"] button[role="tab"]');
+    var tabs = p.document.querySelectorAll('[data-testid="stTabs"] [role="tab"]');
     if (tabs.length > idx) {{ tabs[idx].click(); return true; }}
     return false;
   }}
@@ -679,7 +674,7 @@ def _running_view():
   function attempt() {{ if (tries++ > 30) return; if (!clickTab()) setTimeout(attempt, 100); }}
   attempt();
 }})();
-</script>""", height=0)
+</script>""")
             for i, (analysis_idx, nb_path) in enumerate(analyses):
                 with tabs[i]:
                     if nb_path:
@@ -703,7 +698,8 @@ def _running_view():
 
     proc_done = proc is not None and proc.poll() is not None
     run_pid = st.session_state.get("run_pid")
-    pid_done = run_pid is not None and not g._process_alive(run_pid)
+    # Without a Popen (e.g. after a page reload) all we have is the PID
+    pid_done = proc is None and run_pid is not None and not g._process_alive(run_pid)
     if proc_done or pid_done:
         out_dir = Path(run_output_dir) if run_output_dir else None
         if out_dir:
@@ -712,15 +708,10 @@ def _running_view():
         st.session_state.run_pid = None
         st.session_state.run_started = False
         st.session_state.run_thread_started = False
-        if proc_done and proc.returncode != 0:
-            # Persist error so the completed view can show it
-            error_msg = f"Process exited with code {proc.returncode}"
-            st.session_state["run_error"] = error_msg
-            if out_dir:
-                try:
-                    (out_dir / g._RUN_ERROR_FILE).write_text(error_msg, encoding="utf-8")
-                except Exception:
-                    pass
+        st.session_state.pop("_resume_analysis_idx", None)
+        # Persist the outcome (Popen exit code, else .run_status.json) so the completed view can show it
+        if out_dir:
+            g._record_run_exit(out_dir, proc)
         st.rerun()
 
 
@@ -745,11 +736,11 @@ if st.session_state.get("run_started") and g._has_live_run():
                     pass
         if _ding_enabled and pause_id != st.session_state.get("_last_ding_pause_id"):
             st.session_state["_last_ding_pause_id"] = pause_id
-            st.components.v1.html("""
+            g._run_js("""
 <script>
 (function () {
   try {
-    var p = window.parent || window;
+    var p = window;
     var ACtx = p.AudioContext || p.webkitAudioContext;
     if (!ACtx) return;
     var ctx = new ACtx();
@@ -770,15 +761,12 @@ if st.session_state.get("run_started") and g._has_live_run():
   } catch (e) {}
 })();
 </script>
-""", height=0)
+""")
         result = None
-        nb_path = ""
-        try:
-            nb_path = request_path.read_text(encoding="utf-8").strip()
-        except Exception:
-            pass
-        req_mtime = f"{request_path.stat().st_mtime}" if request_path and request_path.exists() else "0"
-        pause_id = f"paused_{req_mtime}"
+        if _pause_request is None:  # e.g. the agent paused again right after a Continue
+            _pause_request = g._read_pause_request(request_path)
+            _is_between_pause = bool(_pause_request and _pause_request[1] == "between")
+        nb_path = _pause_request[0] if _pause_request else ""
         edit_mode = st.session_state.get(f"pause_edit_mode_{pause_id}", False)
         show_chat = g._should_show_chat()
         num_total = st.session_state.get("run_num_analyses", 1)
@@ -793,6 +781,9 @@ if st.session_state.get("run_started") and g._has_live_run():
             st.markdown("### ✅ Analysis complete — review before continuing")
         else:
             st.markdown('<div class="cv-notebooks-title">⏸\u2003Agent waiting for feedback</div>', unsafe_allow_html=True)
+        _cell_run_error = st.session_state.pop("_cell_run_error", None)
+        if _cell_run_error:
+            st.warning(f"Code cell was not run: {_cell_run_error}")
         if num_total > 1 and paused_analysis_idx is not None:
             analyses = g._collect_notebooks_by_analysis(st.session_state.run_output_dir, num_total)
             tab_labels = [f"Analysis {i}" + (" ⏸" if i == paused_analysis_idx else "") for i, _ in analyses]
@@ -800,12 +791,12 @@ if st.session_state.get("run_started") and g._has_live_run():
             # Always auto-select the paused analysis tab on every render (Streamlit resets tabs to 0 on each rerun)
             if paused_analysis_idx > 1:
                 _target = paused_analysis_idx - 1  # 0-based
-                st.components.v1.html(f"""<script>
+                g._run_js(f"""<script>
 (function() {{
   var idx = {_target};
-  var p = window.parent || window;
+  var p = window;
   function clickTab() {{
-    var tabs = p.document.querySelectorAll('[data-testid="stTabs"] button[role="tab"]');
+    var tabs = p.document.querySelectorAll('[data-testid="stTabs"] [role="tab"]');
     if (tabs.length > idx) {{ tabs[idx].click(); return true; }}
     return false;
   }}
@@ -813,7 +804,7 @@ if st.session_state.get("run_started") and g._has_live_run():
   function attempt() {{ if (tries++ > 30) return; if (!clickTab()) setTimeout(attempt, 100); }}
   attempt();
 }})();
-</script>""", height=0)
+</script>""")
             for i, (aidx, _) in enumerate(analyses):
                 with tabs[i]:
                     if show_chat:
@@ -825,15 +816,10 @@ if st.session_state.get("run_started") and g._has_live_run():
                             import nbformat as nbf
                             from nbformat.v4 import new_code_cell, new_markdown_cell
                             result = g._render_notebook_jupyter_style(nb_path, editable=True, pause_id=pause_id, sidebar_actions=True)
-                            summary_path = Path(st.session_state.run_output_dir) / g._AGENT_SUMMARY_FILE if st.session_state.run_output_dir else None
-                            if summary_path and summary_path.exists():
-                                try:
-                                    summary_text = summary_path.read_text(encoding="utf-8").strip()
-                                    if summary_text:
-                                        st.markdown("**What the agent has done so far:**")
-                                        st.markdown(summary_text)
-                                except Exception:
-                                    pass
+                            summary_text = g._read_pause_summary(st.session_state.run_output_dir)
+                            if summary_text:
+                                st.markdown("**What the agent has done so far:**")
+                                st.markdown(summary_text)
                         else:
                             other_nb_path = analyses[i][1] if i < len(analyses) else None
                             if other_nb_path:
@@ -854,15 +840,10 @@ if st.session_state.get("run_started") and g._has_live_run():
                 import nbformat as nbf
                 from nbformat.v4 import new_code_cell, new_markdown_cell
                 result = g._render_notebook_jupyter_style(nb_path, editable=True, pause_id=pause_id, sidebar_actions=True)
-                summary_path = Path(st.session_state.run_output_dir) / g._AGENT_SUMMARY_FILE if st.session_state.run_output_dir else None
-                if summary_path and summary_path.exists():
-                    try:
-                        summary_text = summary_path.read_text(encoding="utf-8").strip()
-                        if summary_text:
-                            st.markdown("**What the agent has done so far:**")
-                            st.markdown(summary_text)
-                    except Exception:
-                        pass
+                summary_text = g._read_pause_summary(st.session_state.run_output_dir)
+                if summary_text:
+                    st.markdown("**What the agent has done so far:**")
+                    st.markdown(summary_text)
             if show_chat:
                 with _chat_col:
                     _chat_aidx = paused_analysis_idx if paused_analysis_idx else 1
@@ -873,21 +854,30 @@ if st.session_state.get("run_started") and g._has_live_run():
             out = result
             cell_sources, feedback, nb, run_clicked, insert_after_idx, insert_type, continue_clicked, finish_clicked, edit_clicked = out[:9]
             save_clicked = out[9] if len(out) > 9 else False
-            exec_path = g._pause_execute_path()
             run_monitor = st.session_state.get("_cell_run_monitor")
             if run_monitor and run_monitor.get("nb_path") != nb_path:
                 st.session_state.pop("_cell_run_monitor", None)
                 st.rerun()
             if run_monitor and run_monitor.get("nb_path") == nb_path:
                 elapsed = time.monotonic() - float(run_monitor.get("started_monotonic", time.monotonic()))
-                req_consumed = (exec_path is None) or (not exec_path.exists())
-                if req_consumed:
-                    st.session_state["_cell_run_success"] = {
-                        "nb_path": nb_path,
-                        "pause_id": run_monitor.get("pause_id"),
-                        "cell_index": run_monitor.get("cell_index"),
-                        "completed_at": time.time(),
+                # Finished = the agent wrote the done file for *this* request
+                _request_id = run_monitor.get("request_id")
+                done = g._take_execute_done(run_output_dir, _request_id)
+                if done is None and not (Path(run_output_dir) / g._EXECUTE_REQUEST_FILE).exists():
+                    # The agent removes the request after writing done; re-check, else it was dropped
+                    done = g._take_execute_done(run_output_dir, _request_id) or {
+                        "ok": False, "error": "the agent dropped the request (it no longer matched the paused notebook).",
                     }
+                if done is not None:
+                    if done.get("ok", True):
+                        st.session_state["_cell_run_success"] = {
+                            "nb_path": nb_path,
+                            "pause_id": run_monitor.get("pause_id"),
+                            "cell_index": run_monitor.get("cell_index"),
+                            "completed_at": time.time(),
+                        }
+                    else:
+                        st.session_state["_cell_run_error"] = done.get("error") or "execution failed."
                     st.session_state.pop("_cell_run_monitor", None)
                     st.rerun()
                 elif elapsed > 120:
@@ -905,16 +895,13 @@ if st.session_state.get("run_started") and g._has_live_run():
                 with open(nb_path, "w", encoding="utf-8") as f:
                     nbf.write(nb, f)
             if run_clicked is not None:
-                if exec_path:
-                    nb_mtime_before = Path(nb_path).stat().st_mtime_ns if Path(nb_path).exists() else 0
-                    exec_path.unlink(missing_ok=True)  # Clear stale request from a prior click.
-                    req = {"cell_index": run_clicked, "request_id": str(time.time_ns())}
-                    exec_path.write_text(json.dumps(req), encoding="utf-8")
+                if run_output_dir and not _is_between_pause:
+                    _request_id = g._request_execute_cell(run_output_dir, nb_path, run_clicked)
                     st.session_state["_cell_run_monitor"] = {
                         "nb_path": nb_path,
                         "pause_id": pause_id,
                         "cell_index": run_clicked,
-                        "nb_mtime_before": nb_mtime_before,
+                        "request_id": _request_id,
                         "started_monotonic": time.monotonic(),
                     }
                 st.rerun()
@@ -929,17 +916,21 @@ if st.session_state.get("run_started") and g._has_live_run():
                     nbf.write(nb, f)
                 st.session_state["open_edit_cell"] = insert_at
                 st.rerun()
-            elif edit_clicked:
+            elif edit_clicked and not _is_between_pause:
                 st.session_state[f"pause_edit_mode_{pause_id}"] = True
                 st.rerun()
             elif continue_clicked:
-                if _is_between_pause:
+                # Decide from the pause request on disk right now: "__CONTINUE_CURRENT__" must only
+                # ever answer a between-analyses pause, never a pause inside a running analysis.
+                _current_pause = g._read_pause_request(request_path)
+                if _current_pause and _current_pause[1] == "between":
                     # Extend the current analysis further with the user's feedback
                     payload = f"__CONTINUE_CURRENT__:{feedback}" if feedback else "__CONTINUE_CURRENT__"
                     response_path.write_text(payload, encoding="utf-8")
                 else:
                     response_path.write_text(feedback or "", encoding="utf-8")
                 request_path.unlink(missing_ok=True)
+                g._clear_pause_leftovers(run_output_dir)
                 # Clean up stop request file so sidebar no longer shows "Stop requested"
                 _stop_path = (Path(run_output_dir) / g._STOP_REQUEST_FILE) if run_output_dir else None
                 if _stop_path:
@@ -952,11 +943,12 @@ if st.session_state.get("run_started") and g._has_live_run():
                 else:
                     st.session_state.pop("_active_run_tab", None)
                 st.rerun()
-            elif st.session_state.pop("_sb_next_analysis", False):
+            elif _is_between_pause and st.session_state.pop("_sb_next_analysis", False):
                 # Proceed to the next analysis, passing any feedback along
                 _next_feedback = st.session_state.get(f"pause_feedback_{pause_id}", "") or ""
                 response_path.write_text(_next_feedback, encoding="utf-8")
                 request_path.unlink(missing_ok=True)
+                g._clear_pause_leftovers(run_output_dir)
                 _stop_path = (Path(run_output_dir) / g._STOP_REQUEST_FILE) if run_output_dir else None
                 if _stop_path:
                     _stop_path.unlink(missing_ok=True)
@@ -969,6 +961,7 @@ if st.session_state.get("run_started") and g._has_live_run():
             elif finish_clicked:
                 response_path.write_text("__FINISH__", encoding="utf-8")
                 request_path.unlink(missing_ok=True)
+                g._clear_pause_leftovers(run_output_dir)
                 st.session_state["_transitioning_from_pause"] = True
                 st.rerun()
             elif st.session_state.pop("_cell_inline_edit_toggled", False):
@@ -978,6 +971,7 @@ if st.session_state.get("run_started") and g._has_live_run():
             if st.button("Continue (send empty feedback)"):
                 response_path.write_text("", encoding="utf-8")
                 request_path.unlink(missing_ok=True)
+                g._clear_pause_leftovers(run_output_dir)
                 st.rerun()
     else:
         # Update active run tab if a transition just happened
@@ -987,19 +981,19 @@ if st.session_state.get("run_started") and g._has_live_run():
         _do_scroll_bottom = st.session_state.pop("_pending_scroll_bottom", False)
         if _do_scroll_bottom:
             # Set sessionStorage flag so _install_continue_scroll_restore picks it up
-            st.components.v1.html("""<script>
+            g._run_js("""<script>
 (function() {
-  var p = window.parent || window;
+  var p = window;
   p.sessionStorage.removeItem("cellvoyager_scroll_restore");
   p.sessionStorage.setItem("cellvoyager_scroll_to_bottom", String(Date.now()));
 })();
-</script>""", height=0)
+</script>""")
         _running_view()
         # Scroll AFTER the running view has rendered so scrollHeight is correct
         if _do_scroll_bottom:
-            st.components.v1.html("""<script>
+            g._run_js("""<script>
 (function() {
-  var p = window.parent || window;
+  var p = window;
   function scrollToBottom() {
     var h = Math.max(p.document.documentElement.scrollHeight, p.document.body.scrollHeight);
     p.document.documentElement.scrollTop = h;
@@ -1009,18 +1003,14 @@ if st.session_state.get("run_started") and g._has_live_run():
   scrollToBottom();
   [100, 300, 600, 1200, 2500, 5000].forEach(function(t) { setTimeout(scrollToBottom, t); });
 })();
-</script>""", height=0)
+</script>""")
 
 # Interactive edit screen (when analysis was stopped — no agent, but full edit UI)
 elif st.session_state.run_output_dir and not st.session_state.run_started and st.session_state.get("run_show_interactive"):
     request_path = g._pause_request_path()
     response_path = g._pause_response_path()
-    nb_path = ""
-    if request_path and request_path.exists():
-        try:
-            nb_path = request_path.read_text(encoding="utf-8").strip()
-        except Exception:
-            pass
+    _killed_pause = g._read_pause_request(request_path) if request_path else None
+    nb_path = _killed_pause[0] if _killed_pause else ""
     if nb_path and Path(nb_path).exists():
         pause_id = "killed"
         edit_mode = st.session_state.get(f"pause_edit_mode_{pause_id}", False)
@@ -1123,14 +1113,9 @@ elif st.session_state.run_output_dir and not st.session_state.run_started:
     st.caption("From your last run.")
 
     _run_error = st.session_state.get("run_error")
-    # Also try reading from file if session state was lost
+    # Also try the run dir (.run_error / .run_status.json) if session state was lost
     if not _run_error and st.session_state.run_output_dir:
-        _err_file = Path(st.session_state.run_output_dir) / g._RUN_ERROR_FILE
-        if _err_file.exists():
-            try:
-                _run_error = _err_file.read_text(encoding="utf-8").strip()
-            except Exception:
-                pass
+        _run_error = g._saved_run_error(st.session_state.run_output_dir)
 
     if _run_error:
         st.error(f"**Analysis crashed** — {_run_error}")

@@ -13,16 +13,21 @@ needs an OpenAI or Anthropic API model (`--research-model`).
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import time
 from typing import Optional
 
 from cellvoyager.llm import LLMConfigError, LLMError, LLMRefusal, get_client, parse_model_spec
+from cellvoyager.llm.openai_client import responses_text
 from cellvoyager.llm.spec import DEFAULT_OPENAI_RESEARCH_MODEL
+
+log = logging.getLogger(__name__)
 
 _POLL_SECONDS = 5
 _MAX_WAIT_SECONDS = 45 * 60
+_MAX_CONTINUATIONS = 10  # Anthropic: how many paused (pause_turn) turns to resume
 _DYNAMIC_WEB_SEARCH = re.compile(r"claude-(fable|mythos|opus-5|opus-4-[6-9]|sonnet-5|sonnet-4-[6-9])")
 
 
@@ -92,23 +97,36 @@ class DeepResearcher:
         except openai.BadRequestError as e:
             if "background" not in str(e).lower():
                 raise
-            # Some organizations (e.g. zero data retention) can't use background mode.
-            resp = self._sdk.with_options(timeout=_MAX_WAIT_SECONDS).responses.create(**kw)
+            # Some organizations (e.g. zero data retention) can't use background mode. No SDK
+            # retries here: a timed-out request would re-run the whole research step.
+            resp = self._sdk.with_options(timeout=_MAX_WAIT_SECONDS, max_retries=0).responses.create(**kw)
         deadline = time.monotonic() + _MAX_WAIT_SECONDS
-        while getattr(resp, "status", None) in ("queued", "in_progress"):
-            if time.monotonic() > deadline:
-                try:
-                    self._sdk.responses.cancel(resp.id)
-                finally:
+        try:
+            while getattr(resp, "status", None) in ("queued", "in_progress"):
+                if time.monotonic() > deadline:
                     raise LLMError(f"research step timed out after {_MAX_WAIT_SECONDS // 60} minutes")
-            time.sleep(_POLL_SECONDS)
-            resp = self._sdk.responses.retrieve(resp.id)
+                time.sleep(_POLL_SECONDS)
+                resp = self._sdk.responses.retrieve(resp.id)
+        except BaseException:
+            # Timeout, a polling error or Ctrl-C: don't leave the background job running (and billing).
+            self._cancel(resp)
+            raise
+        text = responses_text(resp)  # final answer only, not the "commentary" between searches
         if resp.status != "completed":
             detail = getattr(resp, "error", None) or getattr(resp, "incomplete_details", None)
-            if (resp.output_text or "").strip() and resp.status == "incomplete":
-                return resp.output_text
+            if text.strip() and resp.status == "incomplete":
+                log.warning("research step ended early (%s); using the partial report", detail)
+                return text
             raise LLMError(f"research step ended with status {resp.status}: {detail}")
-        return resp.output_text or ""
+        return text
+
+    def _cancel(self, resp) -> None:
+        if getattr(resp, "status", None) not in ("queued", "in_progress") or not getattr(resp, "id", None):
+            return
+        try:
+            self._sdk.responses.cancel(resp.id)
+        except Exception as e:  # best effort; the original error matters more
+            log.warning("could not cancel background research response %s: %s", resp.id, e)
 
     # ----- Anthropic -------------------------------------------------------------------------
 
@@ -116,17 +134,30 @@ class DeepResearcher:
         tool_type = "web_search_20260209" if _DYNAMIC_WEB_SEARCH.search(self.model) else "web_search_20250305"
         tools = [{"type": tool_type, "name": "web_search", "max_uses": 20}]
         messages: list = [{"role": "user", "content": prompt}]
+        texts: list[str] = []
         resp = None
-        for _ in range(10):  # server-side tool loop may pause long turns
+        for _ in range(_MAX_CONTINUATIONS + 1):
             with self._sdk.messages.stream(
                 model=self.model, max_tokens=32_000, messages=messages, tools=tools
             ) as stream:
                 resp = stream.get_final_message()
+            if resp.stop_reason == "refusal":
+                raise LLMRefusal(f"{self.spec.id} declined the research request")
+            # A paused turn's text is part of the answer: keep every segment's text.
+            texts.extend(b.text for b in resp.content if getattr(b, "type", None) == "text")
             if resp.stop_reason != "pause_turn":
                 break
-            messages = messages + [{"role": "assistant", "content": resp.content}]
-        if resp is None:
-            return ""
-        if resp.stop_reason == "refusal":
-            raise LLMRefusal(f"{self.spec.id} declined the research request")
-        return "".join(b.text for b in resp.content if getattr(b, "type", None) == "text").strip()
+            # Resume the paused turn: send its content back as (the end of) the assistant turn.
+            if messages[-1]["role"] == "assistant":
+                messages = messages[:-1] + [
+                    {"role": "assistant", "content": list(messages[-1]["content"]) + list(resp.content)}
+                ]
+            else:
+                messages = messages + [{"role": "assistant", "content": list(resp.content)}]
+        report = "".join(texts).strip()
+        stop = getattr(resp, "stop_reason", None)
+        if stop in ("pause_turn", "max_tokens", "model_context_window_exceeded"):
+            if not report:
+                raise LLMError(f"research step did not finish (stop_reason={stop}) and wrote no report")
+            log.warning("research step did not finish (stop_reason=%s); using the partial report", stop)
+        return report

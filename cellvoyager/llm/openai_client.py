@@ -8,13 +8,54 @@ from __future__ import annotations
 
 import os
 
-from cellvoyager.llm.base import LLMClient, NativeStructuredFailed, content_text, strip_think
+from cellvoyager.llm.base import (
+    LLMClient,
+    NativeStructuredFailed,
+    content_text,
+    is_output_format_error,
+    parse_native,
+    strip_think,
+)
 from cellvoyager.llm.errors import LLMConfigError, LLMError, LLMRefusal
 from cellvoyager.llm.spec import ModelSpec
 
 
 def _data_url(part: dict) -> str:
     return f"data:{part['media_type']};base64,{part['data']}"
+
+
+def responses_text(resp) -> str:
+    """The answer text of a Responses API response.
+
+    Unlike resp.output_text, this leaves out "commentary" messages (progress notes some models
+    write between tool calls) when the response also has a final answer."""
+    final, every = [], []
+    for item in getattr(resp, "output", None) or []:
+        if getattr(item, "type", None) != "message":
+            continue
+        for c in getattr(item, "content", None) or []:
+            if getattr(c, "type", None) == "output_text" and getattr(c, "text", None):
+                every.append(c.text)
+                if getattr(item, "phase", None) in (None, "final_answer"):
+                    final.append(c.text)
+    return "".join(final or every)
+
+
+def _response_format(schema) -> dict:
+    """Chat Completions response_format for a pydantic model (the SDK's strict JSON schema)."""
+    from openai.lib._parsing import type_to_response_format_param
+
+    return type_to_response_format_param(schema)
+
+
+def _text_format(schema) -> dict:
+    """Responses API text.format for a pydantic model."""
+    try:
+        from openai.lib._parsing._responses import type_to_text_format_param
+    except ImportError:  # pragma: no cover - older SDK layout
+        rf = _response_format(schema)["json_schema"]
+        return {"type": "json_schema", "strict": True, "name": rf["name"], "schema": rf["schema"]}
+    return type_to_text_format_param(schema)
 
 
 class OpenAIClient(LLMClient):
@@ -114,22 +155,29 @@ class OpenAIClient(LLMClient):
 
     # ----- response checks ----------------------------------------------------------------
 
-    def _check_responses(self, resp) -> None:
+    def _check_responses(self, resp, allow_truncated: bool = True) -> str:
+        """Raise for refusals, filtered, failed or (unless allow_truncated) cut-off responses;
+        return the answer text."""
         for item in getattr(resp, "output", None) or []:
             if getattr(item, "type", None) == "message":
                 for c in getattr(item, "content", None) or []:
                     if getattr(c, "type", None) == "refusal":
                         raise LLMRefusal(f"{self.spec.id} refused: {getattr(c, 'refusal', '')}")
+        text = responses_text(resp)
         if getattr(resp, "status", None) == "incomplete":
             reason = getattr(getattr(resp, "incomplete_details", None), "reason", None)
             if reason == "content_filter":
                 raise LLMRefusal(f"{self.spec.id}: response blocked by content filter")
-            if not (getattr(resp, "output_text", "") or "").strip():
-                raise LLMError(f"{self.spec.id}: incomplete response ({reason}); try a larger CELLVOYAGER_MAX_OUTPUT_TOKENS")
+            if not (allow_truncated and text.strip()):
+                raise LLMError(
+                    f"{self.spec.id}: incomplete response ({reason}); try a larger CELLVOYAGER_MAX_OUTPUT_TOKENS"
+                )
         if getattr(resp, "status", None) == "failed":
             raise LLMError(f"{self.spec.id}: response failed: {getattr(resp, 'error', None)}")
+        return text
 
-    def _check_choice(self, resp):
+    def _check_choice(self, resp, allow_truncated: bool = True) -> str:
+        """Same as _check_responses, for Chat Completions; returns the content without <think> blocks."""
         if not resp.choices:
             raise LLMError(f"{self.spec.id}: empty response")
         choice = resp.choices[0]
@@ -137,45 +185,47 @@ class OpenAIClient(LLMClient):
             raise LLMRefusal(f"{self.spec.id} refused: {choice.message.refusal}")
         if choice.finish_reason == "content_filter":
             raise LLMRefusal(f"{self.spec.id}: response blocked by content filter")
-        return choice
+        text = strip_think(choice.message.content)
+        if choice.finish_reason == "length" and not (allow_truncated and text):
+            raise LLMError(
+                f"{self.spec.id}: output hit the token limit before the answer was complete; raise "
+                "CELLVOYAGER_MAX_OUTPUT_TOKENS (or the server's output/context limit)"
+            )
+        return text
 
     # ----- LLMClient hooks ------------------------------------------------------------------
 
     def _complete_text(self, system, messages, max_tokens) -> str:
         if self.api == "responses":
             resp = self.client.responses.create(**self._responses_kwargs(system, messages, max_tokens))
-            self._check_responses(resp)
-            return resp.output_text or ""
+            return self._check_responses(resp)
         resp = self.client.chat.completions.create(**self._chat_kwargs(system, messages, max_tokens))
-        choice = self._check_choice(resp)
-        return strip_think(choice.message.content)
+        return self._check_choice(resp)
 
     def _complete_native_structured(self, system, messages, schema, max_tokens):
+        # create(), not parse(): parse() validates the JSON before the finish reason can be
+        # checked, so a refusal or a reply cut off at the token limit would look like bad JSON.
         oa = self._openai
         try:
             if self.api == "responses":
-                resp = self.client.responses.parse(
-                    text_format=schema, **self._responses_kwargs(system, messages, max_tokens)
-                )
-                self._check_responses(resp)
-                parsed = resp.output_parsed
+                kw = self._responses_kwargs(system, messages, max_tokens)
+                kw["text"] = {"format": _text_format(schema)}
+                resp = self.client.responses.create(**kw)
+                text = self._check_responses(resp, allow_truncated=False)
             else:
-                resp = self.client.chat.completions.parse(
-                    response_format=schema, **self._chat_kwargs(system, messages, max_tokens)
-                )
-                choice = self._check_choice(resp)
-                parsed = choice.message.parsed
+                kw = self._chat_kwargs(system, messages, max_tokens)
+                kw["response_format"] = _response_format(schema)
+                resp = self.client.chat.completions.create(**kw)
+                text = self._check_choice(resp, allow_truncated=False)
         except (oa.BadRequestError, oa.UnprocessableEntityError, oa.NotFoundError) as e:
-            if isinstance(e, oa.NotFoundError) and "model" in str(e).lower():
-                raise  # a missing model is not a structured-output problem
-            raise NativeStructuredFailed(f"{type(e).__name__}: {e}", permanent=True) from e
+            if is_output_format_error(getattr(e, "param", None), getattr(e, "message", None)):
+                raise NativeStructuredFailed(f"{type(e).__name__}: {e}", permanent=True) from e
+            raise  # e.g. context length exceeded or a missing model: not a structured-output problem
+        except oa.ContentFilterFinishReasonError as e:  # raised by SDK parse helpers
+            raise LLMRefusal(f"{self.spec.id}: response blocked by content filter") from e
         except oa.LengthFinishReasonError as e:
             raise LLMError(
                 f"{self.spec.id}: output hit the token limit before the JSON was complete; "
                 "raise CELLVOYAGER_MAX_OUTPUT_TOKENS"
             ) from e
-        except ValueError as e:  # the server accepted the schema but the model ignored it
-            raise NativeStructuredFailed(str(e), permanent=not self.spec.uses_openai_public_api) from e
-        if parsed is None:
-            raise NativeStructuredFailed("no parsed output in the response")
-        return parsed
+        return parse_native(schema, text)

@@ -6,38 +6,40 @@ import base64
 import html
 import json
 import os
+import re
+import shutil
 import signal
 import uuid
 import subprocess
 import sys
 import threading
 import time
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import markdown as _markdown
+import nh3
+import psutil
 import streamlit as st
 
 
 def _launch_resume(output_dir: str, analysis_idx: int, run_to_completion: bool = False) -> None:
-    """Launch run_v2 in resume mode for the given analysis. Sets session state and reruns.
-    If run_to_completion=True (e.g. when resuming from Stop), use high intervene_every so the agent
-    runs to completion without pausing for feedback."""
+    """Launch run_cellvoyager.py in resume mode for the given analysis. Sets session state.
+    If run_to_completion=True (e.g. when resuming from Stop), pass --resume-intervene-every 999
+    so the agent runs to completion without pausing for feedback."""
     out_dir = Path(output_dir)
-    # Clear stale pause/step/stop files so we don't show wrong UI from previous stopped run
-    for f in (_PAUSE_REQUEST_FILE, _PAUSE_RESPONSE_FILE, _STEP_COUNT_FILE, _STOP_REQUEST_FILE, _KILL_CELL_FILE, _RUNNING_CELL_FILE):
+    # Clear stale control/status files so we don't show wrong UI from the previous run
+    for f in (
+        _PAUSE_REQUEST_FILE, _PAUSE_RESPONSE_FILE, _STEP_COUNT_FILE, _STOP_REQUEST_FILE,
+        _KILL_CELL_FILE, _RUNNING_CELL_FILE, _EXECUTE_REQUEST_FILE, _EXECUTE_DONE_FILE,
+        _GUI_SUMMARY_FILE, _RUN_STATUS_FILE, _RUN_ERROR_FILE,
+    ):
         (out_dir / f).unlink(missing_ok=True)
-    if run_to_completion:
-        cfg_path = out_dir / _RUN_CONFIG_FILE
-        if cfg_path.exists():
-            try:
-                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                cfg["intervene_every_restore"] = cfg.get("intervene_every", 1)
-                cfg["intervene_every"] = 999
-                cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-            except Exception:
-                pass
+    st.session_state.pop("run_error", None)
+    try:
+        cfg = json.loads((out_dir / _RUN_CONFIG_FILE).read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
     cmd = [
         sys.executable, str(ROOT / "run_cellvoyager.py"),
         "--resume",
@@ -46,9 +48,7 @@ def _launch_resume(output_dir: str, analysis_idx: int, run_to_completion: bool =
     ]
     if run_to_completion:
         cmd.extend(["--resume-intervene-every", "999"])
-    env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
-    env["CELLVOYAGER_GUI_INTERACTIVE"] = "1"
+    env = _run_env(bool(cfg.get("interactive_mode", True)))
     proc = subprocess.Popen(
         cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, bufsize=1, env=env, start_new_session=True,
@@ -64,9 +64,24 @@ def _launch_resume(output_dir: str, analysis_idx: int, run_to_completion: bool =
     st.session_state.run_interactive_mode = True
     st.session_state.run_thread_started = True
     st.session_state._is_resuming = True  # cleared once the first pause arrives
+    # Show the resumed analysis' tab (and mark it as the running one) in the running view
+    st.session_state["_active_run_tab"] = analysis_idx - 1
+    st.session_state["_resume_analysis_idx"] = analysis_idx
     t = threading.Thread(target=_read_output, args=(proc, st.session_state.run_output, log_path))
     t.daemon = True
     t.start()
+
+
+def _run_env(pause_between_analyses: bool) -> dict:
+    """Environment for a GUI-launched run_cellvoyager.py process."""
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["CELLVOYAGER_GUI_INTERACTIVE"] = "1"
+    # The GUI always passes --interactive (for Stop/pause plumbing); this decides whether
+    # the agent also pauses between analyses (Interactive mode checkbox).
+    env["CELLVOYAGER_PAUSE_BETWEEN_ANALYSES"] = "1" if pause_between_analyses else "0"
+    return env
+
 
 # Paths
 ROOT = Path(__file__).resolve().parent.parent
@@ -74,8 +89,7 @@ UPLOADS_DIR = ROOT / "gui_uploads"
 OUTPUTS_BASE = ROOT / "outputs"
 _LAST_RUN_FILE = OUTPUTS_BASE / ".last_run"
 
-# Session state
-for key, default in [
+_SESSION_DEFAULTS = [
     ("run_proc", None),
     ("run_output", []),
     ("run_cmd", None),
@@ -106,27 +120,226 @@ for key, default in [
     ("home_execution_base_url", ""),
     ("home_research_model", ""),
     ("session_runs", []),
-]:
-    if key not in st.session_state:
-        st.session_state[key] = default
+]
+
+
+def init_session_state() -> None:
+    """Fill in missing session-state defaults. Call at the top of every page: module-level code
+    runs only once per server process, but every browser session/reload has its own state."""
+    for key, default in _SESSION_DEFAULTS:
+        if key not in st.session_state:
+            # Copy mutable defaults so sessions never share a list
+            st.session_state[key] = list(default) if isinstance(default, list) else default
+
 
 _PAUSE_REQUEST_FILE = ".cellvoyager_pause_request"
 _PAUSE_RESPONSE_FILE = ".cellvoyager_pause_response"
 _EXECUTE_REQUEST_FILE = ".cellvoyager_execute_request"
+_EXECUTE_DONE_FILE = ".cellvoyager_execute_done"
 _STEP_COUNT_FILE = ".cellvoyager_step_count"
 _STOP_REQUEST_FILE = ".cellvoyager_stop_request"
 _KILL_CELL_FILE = ".cellvoyager_kill_cell"
 _RUNNING_CELL_FILE = ".cellvoyager_running_cell"
-_AGENT_SUMMARY_FILE = ".cellvoyager_agent_summary"
-_CHAT_REQUEST_FILE = ".cellvoyager_chat_request"
-_CHAT_RESPONSE_FILE = ".cellvoyager_chat_response"
+_AGENT_SUMMARY_FILE = ".cellvoyager_agent_summary"  # written only by the agent
+_GUI_SUMMARY_FILE = ".cellvoyager_gui_summary"  # written by the GUI's Stop summary thread
 _CHAT_HISTORY_PREFIX = ".chat_history"
 _RUN_PID_FILE = ".run_pid"
 _RUN_LOG_FILE = ".run_log"
-_RUN_INTERACTIVE_FILE = ".run_interactive"
 _RUN_CONFIG_FILE = ".run_config.json"
 _RUN_ERROR_FILE = ".run_error"
+_RUN_STATUS_FILE = ".run_status.json"  # written by run_cellvoyager.py when it exits
 _LAST_DISPLAYED_DIR = ".last_displayed"
+
+_PAUSE_KINDS = ("step", "forced", "between")
+_ANALYSIS_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    """Write JSON to path via a temp file + os.replace so readers never see a partial file."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path) -> Any:
+    """Parsed JSON content of path, or None if it is missing or not valid JSON."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _same_path(a, b) -> bool:
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except Exception:
+        return False
+
+
+def _valid_analysis_name(name: str | None) -> bool:
+    """Analysis names become file/folder names: letters, digits, '.', '_' and '-' only."""
+    return bool(name) and _ANALYSIS_NAME_RE.fullmatch(name) is not None
+
+
+def _upload_dest(name: str) -> Path:
+    """A new, unique path under UPLOADS_DIR for an uploaded file. Only the file's base name is
+    kept (never directories from the client), inside a fresh per-upload folder so uploads with
+    the same name don't overwrite each other."""
+    base = Path(str(name or "").replace("\\", "/")).name.replace("\x00", "")
+    if base in ("", ".", ".."):
+        base = "upload"
+    dest_dir = UPLOADS_DIR / f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    return dest_dir / base
+
+
+def _save_upload(uploaded_file) -> Path:
+    """Stream an st.file_uploader file to a unique path under UPLOADS_DIR (no full in-memory copy)."""
+    dest = _upload_dest(uploaded_file.name)
+    uploaded_file.seek(0)
+    with open(dest, "wb") as f:
+        shutil.copyfileobj(uploaded_file, f, length=16 * 1024 * 1024)
+    return dest
+
+
+def _read_pause_request(path) -> tuple[str, str] | None:
+    """(nb_path, kind) from a pause-request file, or None if it is missing/unreadable.
+    Accepts the JSON format {"nb_path", "kind"} and the legacy plain-text notebook path (kind "step")."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except Exception:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        if text.lstrip().startswith("{"):
+            return None  # partially written JSON
+        return text.strip(), "step"
+    if not isinstance(data, dict):
+        return text.strip(), "step"
+    kind = data.get("kind")
+    return str(data.get("nb_path") or "").strip(), (kind if kind in _PAUSE_KINDS else "step")
+
+
+def _read_pause_summary(output_dir) -> str:
+    """The agent's pause summary if present, else the GUI's own (Stop) summary."""
+    if not output_dir:
+        return ""
+    for name in (_AGENT_SUMMARY_FILE, _GUI_SUMMARY_FILE):
+        try:
+            text = (Path(output_dir) / name).read_text(encoding="utf-8").strip()
+        except Exception:
+            continue
+        if text:
+            return text
+    return ""
+
+
+def _clear_pause_leftovers(output_dir) -> None:
+    """Drop per-pause GUI requests (pending cell runs, GUI summary) when leaving a pause."""
+    st.session_state.pop("_cell_run_monitor", None)
+    if not output_dir:
+        return
+    for name in (_EXECUTE_REQUEST_FILE, _EXECUTE_DONE_FILE, _GUI_SUMMARY_FILE):
+        (Path(output_dir) / name).unlink(missing_ok=True)
+
+
+def _read_running_cell(nb_path) -> dict | None:
+    """The agent's running-cell info if it refers to nb_path, else None.
+    Legacy files without nb_path are ignored."""
+    info = _read_json(Path(nb_path).parent / _RUNNING_CELL_FILE)
+    if not isinstance(info, dict) or not info.get("nb_path"):
+        return None
+    if not _same_path(info["nb_path"], nb_path):
+        return None
+    try:
+        info["cell_index"] = int(info.get("cell_index"))
+    except (TypeError, ValueError):
+        return None
+    try:
+        info["started_at"] = float(info.get("started_at") or time.time())
+    except (TypeError, ValueError):
+        info["started_at"] = time.time()
+    return info
+
+
+def _request_execute_cell(output_dir, nb_path: str, cell_index: int) -> str:
+    """Ask the paused agent to run a cell. Returns the request_id to wait for in the done file."""
+    out = Path(output_dir)
+    request_id = uuid.uuid4().hex
+    (out / _EXECUTE_DONE_FILE).unlink(missing_ok=True)
+    _write_json_atomic(out / _EXECUTE_REQUEST_FILE, {
+        "cell_index": int(cell_index), "nb_path": nb_path, "request_id": request_id,
+    })
+    return request_id
+
+
+def _take_execute_done(output_dir, request_id: str) -> dict | None:
+    """The agent's completion record for request_id (consumed), or None if not finished yet."""
+    path = Path(output_dir) / _EXECUTE_DONE_FILE
+    done = _read_json(path)
+    if not isinstance(done, dict) or done.get("request_id") != request_id:
+        return None
+    path.unlink(missing_ok=True)
+    return done
+
+
+def _read_run_status(output_dir) -> dict | None:
+    data = _read_json(Path(output_dir) / _RUN_STATUS_FILE) if output_dir else None
+    return data if isinstance(data, dict) else None
+
+
+def _status_exit_code(status: dict | None) -> int | None:
+    try:
+        return int(status["exit_code"]) if status and status.get("exit_code") is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _finished_run_error(output_dir, proc=None) -> str | None:
+    """Error message if a run that has just ended crashed, None if it completed normally.
+    Uses the Popen exit code when we have it, else run_cellvoyager.py's .run_status.json."""
+    status = _read_run_status(output_dir)
+    code = proc.returncode if proc is not None and proc.poll() is not None else None
+    if code is None:
+        code = _status_exit_code(status)
+    if code is None:
+        return "The analysis process ended without reporting an exit status (it may have been killed)."
+    if code == 0:
+        return None
+    return (status or {}).get("error") or f"Process exited with code {code}"
+
+
+def _record_run_exit(output_dir, proc=None) -> None:
+    """Store the outcome of a run that has just ended (session state + .run_error)."""
+    error = _finished_run_error(output_dir, proc)
+    if error:
+        st.session_state["run_error"] = error
+        if output_dir:
+            try:
+                (Path(output_dir) / _RUN_ERROR_FILE).write_text(error, encoding="utf-8")
+            except Exception:
+                pass
+    else:
+        st.session_state.pop("run_error", None)
+
+
+def _saved_run_error(output_dir) -> str | None:
+    """Crash message persisted for a finished run (.run_error, or a non-zero .run_status.json)."""
+    if not output_dir:
+        return None
+    try:
+        text = (Path(output_dir) / _RUN_ERROR_FILE).read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    except Exception:
+        pass
+    status = _read_run_status(output_dir)
+    code = _status_exit_code(status)
+    if code not in (None, 0):
+        return status.get("error") or f"Process exited with code {code}"
+    return None
 
 
 def _chat_history_file(output_dir: str, analysis_idx: int | None) -> Path | None:
@@ -156,11 +369,28 @@ def _save_chat_history(output_dir: str, analysis_idx: int | None, messages: list
 
 
 def _process_alive(pid: int) -> bool:
+    """True only if pid is a live (non-zombie) run_cellvoyager.py process. A stale .run_pid can
+    point to an exited run (zombie) or to an unrelated process that reused the PID."""
     try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, ProcessLookupError):
+        proc = psutil.Process(int(pid))
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        cmdline = proc.cmdline()
+    except (psutil.Error, OSError, TypeError, ValueError):
         return False
+    return any(Path(arg).name == "run_cellvoyager.py" for arg in cmdline)
+
+
+def _signal_run(pid: int, sig: int) -> None:
+    """Send sig to a verified run process: to its whole process group when it leads one
+    (GUI runs start with start_new_session=True), otherwise only to the process itself."""
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+    except (OSError, ProcessLookupError):
+        pass
 
 
 def _parse_run_progress(log_text: str) -> tuple[int, int]:
@@ -199,8 +429,9 @@ def _get_run_log() -> str:
 
 def _has_live_run() -> bool:
     proc = st.session_state.get("run_proc")
-    if proc is not None and proc.poll() is None:
-        return True
+    if proc is not None:
+        # We own this process; once it has exited its PID may be reused by something else.
+        return proc.poll() is None
     pid = st.session_state.get("run_pid")
     if pid is None:
         out_dir = st.session_state.get("run_output_dir")
@@ -293,34 +524,32 @@ def _request_pause() -> bool:
     (out_dir / _STOP_REQUEST_FILE).write_text("1", encoding="utf-8")
     # Clear stale response from prior pause so backend waits for a fresh Continue/Finish.
     (out_dir / _PAUSE_RESPONSE_FILE).unlink(missing_ok=True)
-    # Generate summary in background so the Stop button responds instantly.
+    (out_dir / _GUI_SUMMARY_FILE).unlink(missing_ok=True)
+    # Generate summary in background so the Stop button responds instantly. It goes to the
+    # GUI's own summary file; the agent's summary file is written only by the agent.
     def _bg_summary():
         try:
             notebooks = sorted(out_dir.glob("*.ipynb"), key=lambda p: p.stat().st_mtime, reverse=True)
             if notebooks:
                 summary = _extract_agent_summary_from_notebook(notebooks[0])
-                (out_dir / _AGENT_SUMMARY_FILE).write_text(summary, encoding="utf-8")
+                (out_dir / _GUI_SUMMARY_FILE).write_text(summary, encoding="utf-8")
         except Exception:
             pass
-    import threading
     threading.Thread(target=_bg_summary, daemon=True).start()
     return True
 
 
-def _kill_cell_path() -> Path | None:
-    """Return the kill-cell signal file path, or None if no output dir."""
-    out_dir_str = st.session_state.get("run_output_dir")
-    if not out_dir_str:
-        return None
-    return Path(out_dir_str).resolve() / _KILL_CELL_FILE
-
-
-def _request_kill_cell() -> bool:
-    """Signal the agent/kernel to interrupt the currently running cell."""
-    p = _kill_cell_path()
-    if p is None:
+def _request_kill_cell(nb_path: str, cell_index: int) -> bool:
+    """Ask the agent to interrupt cell_index of nb_path. The kill file is written only while the
+    agent reports that exact cell as running, so a stale request can't interrupt a later cell."""
+    info = _read_running_cell(nb_path)
+    if info is None or info["cell_index"] != int(cell_index):
         return False
-    p.write_text("1", encoding="utf-8")
+    _write_json_atomic(Path(nb_path).parent / _KILL_CELL_FILE, {
+        "cell_index": int(cell_index),
+        "nb_path": info["nb_path"],  # the agent's own spelling of the path
+        "requested_at": time.time(),
+    })
     return True
 
 
@@ -329,33 +558,28 @@ def _kill_analysis(show_interactive_edit=True):
     proc = st.session_state.get("run_proc")
     pid = st.session_state.get("run_pid")
     out_dir = Path(st.session_state.get("run_output_dir", "")) if st.session_state.get("run_output_dir") else None
-    pid_to_kill = (proc.pid if proc is not None else None) or pid
+    # Only signal a process we know is our run: our live Popen, or a PID that still is run_cellvoyager.py.
+    if proc is not None:
+        pid_to_kill = proc.pid if proc.poll() is None else None
+    else:
+        pid_to_kill = pid if pid is not None and _process_alive(pid) else None
     if pid_to_kill is not None:
-        try:
-            pgid = os.getpgid(pid_to_kill)
-            os.killpg(pgid, signal.SIGTERM)
-        except (OSError, ProcessLookupError):
-            try:
-                if proc is not None:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                elif pid is not None:
-                    os.kill(pid, signal.SIGTERM)
-            except (OSError, subprocess.TimeoutExpired):
+        _signal_run(pid_to_kill, signal.SIGTERM)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if proc is not None:
+                if proc.poll() is not None:
+                    break
+            elif not _process_alive(pid_to_kill):
+                break
+            time.sleep(0.1)
+        if (proc.poll() is None) if proc is not None else _process_alive(pid_to_kill):
+            _signal_run(pid_to_kill, signal.SIGKILL)
+            if proc is not None:
                 try:
-                    if proc is not None:
-                        proc.kill()
-                    elif pid is not None:
-                        os.kill(pid, signal.SIGKILL)
-                except OSError:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
                     pass
-        time.sleep(0.3)
-        if _process_alive(pid_to_kill):
-            try:
-                pgid = os.getpgid(pid_to_kill)
-                os.killpg(pgid, signal.SIGKILL)
-            except (OSError, ProcessLookupError):
-                pass
     out_dir_str = st.session_state.get("run_output_dir")
     keys_to_drop = [k for k in st.session_state.keys() if isinstance(k, str) and out_dir_str and k.startswith("agent_chat_") and out_dir_str in k]
     for k in keys_to_drop:
@@ -368,12 +592,16 @@ def _kill_analysis(show_interactive_edit=True):
     st.session_state.run_cmd = None
     if out_dir and out_dir.exists():
         (out_dir / _RUN_PID_FILE).unlink(missing_ok=True)
+        if pid_to_kill is not None:
+            # Stopped by the user, not crashed: drop any exit status the dying process wrote
+            (out_dir / _RUN_STATUS_FILE).unlink(missing_ok=True)
     if show_interactive_edit and out_dir and out_dir.exists():
         st.session_state.run_show_interactive = True
         _restore_last_displayed(out_dir)
         notebooks = sorted(out_dir.glob("*.ipynb"), key=lambda p: p.stat().st_mtime, reverse=True)
         if notebooks:
-            (out_dir / _PAUSE_REQUEST_FILE).write_text(str(notebooks[0]), encoding="utf-8")
+            # GUI-only marker for the "Analysis stopped" edit screen (the agent is gone).
+            _write_json_atomic(out_dir / _PAUSE_REQUEST_FILE, {"nb_path": str(notebooks[0]), "kind": "forced"})
     else:
         st.session_state.run_output_dir = None
         st.session_state.run_show_interactive = False
@@ -463,6 +691,83 @@ def _normalize_output_text(text: Any) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+# Notebook HTML outputs and chat replies are untrusted (they can echo dataset contents, or an
+# LLM's text): they are rendered inside the app page, so only an allowlist of formatting
+# markup survives. No scripts, event handlers, iframes, objects, forms or <style> blocks.
+_SAFE_HTML_TAGS = {
+    "a", "abbr", "b", "blockquote", "br", "caption", "code", "col", "colgroup", "dd", "del", "div",
+    "dl", "dt", "em", "font", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "ins", "kbd",
+    "li", "mark", "ol", "p", "pre", "q", "s", "samp", "small", "span", "strong", "sub", "sup",
+    "table", "tbody", "td", "tfoot", "th", "thead", "tr", "u", "ul",
+}
+_SAFE_HTML_ATTRIBUTES = {
+    "*": {"style", "title", "align", "valign"},
+    "a": {"href"},
+    "img": {"src", "alt", "width", "height"},
+    "td": {"colspan", "rowspan"},
+    "th": {"colspan", "rowspan"},
+    "col": {"span"},
+    "colgroup": {"span"},
+    "font": {"color"},
+    "table": {"border", "cellpadding", "cellspacing"},
+    "ol": {"start"},
+}
+# Inline styles: formatting only (no positioning/overlays, no url() fetches)
+_SAFE_STYLE_PROPERTIES = {
+    "color", "background-color", "text-align", "vertical-align", "font-weight", "font-style",
+    "font-size", "font-family", "text-decoration", "white-space", "border", "border-collapse",
+    "border-color", "border-style", "border-width", "border-top", "border-bottom", "border-left",
+    "border-right", "padding", "padding-top", "padding-bottom", "padding-left", "padding-right",
+    "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "width", "max-width",
+    "min-width", "height",
+}
+_BASE64_RE = re.compile(r"[A-Za-z0-9+/=\s]*")
+
+
+def _safe_html_attribute(tag: str, attr: str, value: str) -> str | None:
+    # data: URLs only as <img> sources with an image type (no data:text/html links)
+    if attr in ("href", "src") and value.strip().lower().startswith("data:"):
+        if not (tag == "img" and attr == "src" and value.strip().lower().startswith("data:image/")):
+            return None
+    return value
+
+
+def _sanitize_html(fragment: str) -> str:
+    """Allowlist-sanitize an untrusted HTML fragment before it is inserted into the page."""
+    return nh3.clean(
+        str(fragment),
+        tags=_SAFE_HTML_TAGS,
+        attributes=_SAFE_HTML_ATTRIBUTES,
+        attribute_filter=_safe_html_attribute,
+        url_schemes={"http", "https", "mailto", "data"},
+        filter_style_properties=_SAFE_STYLE_PROPERTIES,
+        link_rel="noopener noreferrer",
+    )
+
+
+def _joined(value: Any) -> str:
+    return "".join(str(v) for v in value) if isinstance(value, list) else str(value)
+
+
+def _image_output_html(data: dict) -> list[str]:
+    """SVG / PNG outputs as <img> tags (SVG as a data URL, so its scripts never run)."""
+    parts = []
+    if "image/svg+xml" in data:
+        svg_b64 = base64.b64encode(_joined(data["image/svg+xml"]).encode("utf-8")).decode("ascii")
+        parts.append(
+            f'<div style="margin-top:0.5em;"><img src="data:image/svg+xml;base64,{svg_b64}" '
+            'style="max-width:100%;height:auto;" /></div>'
+        )
+    if "image/png" in data:
+        b64 = _joined(data["image/png"])
+        if _BASE64_RE.fullmatch(b64):
+            b64 = "".join(b64.split())
+            parts.append(f'<div style="margin-top:0.5em;"><img src="data:image/png;base64,{b64}" style="max-width:100%;height:auto;" /></div>')
+        else:
+            parts.append('<span style="color:#6b7280;font-size:1.25rem;">[Image output]</span>')
+    return parts
+
+
 def _render_cell_outputs(cell, show_success_toast: bool = False):
     if cell.cell_type != "code":
         return
@@ -480,58 +785,20 @@ def _render_cell_outputs(cell, show_success_toast: bool = False):
                 parts.append(
                     f'<div style="{_TEXT_OUTPUT_STYLE} color:{color};">{html.escape(text)}</div>'
                 )
-        elif ot == "execute_result":
+        elif ot in ("execute_result", "display_data"):
             data = out.get("data", {})
-            exec_count = out.get("execution_count")
-            prefix = f'<span style="font-style:italic;color:#6b7280;">Out[{exec_count}]:</span> ' if exec_count is not None else ""
+            exec_count = out.get("execution_count") if ot == "execute_result" else None
+            prefix = (
+                f'<span style="font-style:italic;color:#6b7280;">Out[{html.escape(str(exec_count))}]:</span> '
+                if exec_count is not None else ""
+            )
             if "text/html" in data:
-                html_val = data["text/html"]
-                if isinstance(html_val, list):
-                    html_val = "".join(str(h) for h in html_val)
-                else:
-                    html_val = str(html_val)
+                html_val = _sanitize_html(_joined(data["text/html"]))
                 parts.append(f'<div class="output_html">{prefix}<div style="margin-top:0.25em;">{html_val}</div></div>')
             elif "text/plain" in data:
                 plain = _normalize_output_text(data["text/plain"])
                 parts.append(f'<div style="{_TEXT_OUTPUT_STYLE}">{prefix}{html.escape(plain)}</div>')
-            if "image/svg+xml" in data:
-                svg = data["image/svg+xml"]
-                if isinstance(svg, list):
-                    svg = "".join(str(s) for s in svg)
-                parts.append(f'<div style="margin-top:0.5em;">{svg}</div>')
-            if "image/png" in data:
-                try:
-                    b64 = data["image/png"]
-                    if isinstance(b64, list):
-                        b64 = "".join(b64)
-                    parts.append(f'<div style="margin-top:0.5em;"><img src="data:image/png;base64,{b64}" style="max-width:100%;height:auto;" /></div>')
-                except Exception:
-                    parts.append('<span style="color:#6b7280;font-size:1.25rem;">[Image output]</span>')
-        elif ot == "display_data":
-            data = out.get("data", {})
-            if "text/html" in data:
-                html_val = data["text/html"]
-                if isinstance(html_val, list):
-                    html_val = "".join(str(h) for h in html_val)
-                else:
-                    html_val = str(html_val)
-                parts.append(f'<div class="output_html"><div style="margin-top:0.25em;">{html_val}</div></div>')
-            elif "text/plain" in data:
-                plain = _normalize_output_text(data["text/plain"])
-                parts.append(f'<div style="{_TEXT_OUTPUT_STYLE}">{html.escape(plain)}</div>')
-            if "image/svg+xml" in data:
-                svg = data["image/svg+xml"]
-                if isinstance(svg, list):
-                    svg = "".join(str(s) for s in svg)
-                parts.append(f'<div style="margin-top:0.5em;">{svg}</div>')
-            if "image/png" in data:
-                try:
-                    b64 = data["image/png"]
-                    if isinstance(b64, list):
-                        b64 = "".join(b64)
-                    parts.append(f'<div style="margin-top:0.5em;"><img src="data:image/png;base64,{b64}" style="max-width:100%;height:auto;" /></div>')
-                except Exception:
-                    parts.append('<span style="color:#6b7280;font-size:1.25rem;">[Image output]</span>')
+            parts.extend(_image_output_html(data))
         elif ot == "error":
             tb = out.get("traceback", [])
             if isinstance(tb, list):
@@ -730,14 +997,9 @@ def _render_notebook_jupyter_style(nb_path, editable=False, pause_id=None, stand
                     nbf.write(nb, f)
             except Exception:
                 pass
-    # Read the running-cell signal file (written by the execution backend)
-    _running_cell_info = None
-    _running_file = Path(nb_path).parent / _RUNNING_CELL_FILE
-    if _running_file.exists():
-        try:
-            _running_cell_info = json.loads(_running_file.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+    # Read the running-cell signal file (written by the execution backend) — only if it is
+    # about this notebook (other analyses' tabs must not show the indicator).
+    _running_cell_info = _read_running_cell(nb_path)
     edit_mode = editable and pause_id and st.session_state.get(f"pause_edit_mode_{pause_id}", False)
     if edit_mode:
         st.markdown(
@@ -807,14 +1069,14 @@ def _render_notebook_jupyter_style(nb_path, editable=False, pause_id=None, stand
                 if (not edit_mode and not editable
                         and cell.cell_type == "code"
                         and _running_cell_info is not None
-                        and _running_cell_info.get("cell_index") == i):
-                    _elapsed = time.time() - _running_cell_info.get("started_at", time.time())
+                        and _running_cell_info["cell_index"] == i):
+                    _elapsed = time.time() - _running_cell_info["started_at"]
                     _rc, _kc = st.columns([4, 1])
                     with _rc:
                         st.info(f"⏳ Running... ({_elapsed:.0f}s)")
                     with _kc:
                         if st.button("⛔ Kill", key=f"kill_cell_agent_{nb_path}_{i}", type="primary"):
-                            _request_kill_cell()
+                            _request_kill_cell(nb_path, i)
             if edit_mode:
                 if cell.cell_type == "code" and not standalone_edit:
                     is_running_this_cell = (
@@ -830,7 +1092,12 @@ def _render_notebook_jupyter_style(nb_path, editable=False, pause_id=None, stand
                             st.info(f"⏳ Running code cell... ({elapsed:.0f}s)")
                         with _kc:
                             if st.button("⛔ Kill", key=f"kill_cell_edit_{pause_id}_{i}", type="primary"):
-                                _request_kill_cell()
+                                if not _request_kill_cell(nb_path, i):
+                                    # Not started yet (or already finished): withdraw the request.
+                                    _out = Path(nb_path).parent
+                                    _req = _read_json(_out / _EXECUTE_REQUEST_FILE)
+                                    if isinstance(_req, dict) and _req.get("request_id") == run_monitor.get("request_id"):
+                                        (_out / _EXECUTE_REQUEST_FILE).unlink(missing_ok=True)
                                 st.session_state.pop("_cell_run_monitor", None)
                                 st.session_state["_killed_cell"] = {
                                     "nb_path": nb_path,
@@ -844,6 +1111,8 @@ def _render_notebook_jupyter_style(nb_path, editable=False, pause_id=None, stand
                             key=f"run_cell_{pause_id}_{i}",
                             type="primary",
                             width="stretch",
+                            # One cell at a time: a second request would replace the pending one
+                            disabled=isinstance(run_monitor, dict),
                         ):
                             run_clicked = i
                 ins_cols = st.columns([1, 1, 2])
@@ -927,36 +1196,6 @@ def _render_notebook_jupyter_style(nb_path, editable=False, pause_id=None, stand
     return None
 
 
-def _render_notebook(nb_path):
-    try:
-        from nbconvert import HTMLExporter
-        import nbformat
-        with open(nb_path, encoding="utf-8") as f:
-            content = f.read()
-        if not content.strip():
-            st.warning(f"Notebook is empty or still being written: `{Path(nb_path).name}`")
-            return
-        nb = nbformat.reads(content, as_version=4)
-        exporter = HTMLExporter()
-        exporter.template_name = "classic"
-        body, _ = exporter.from_notebook_node(nb)
-        scroll_script = """
-        <script>
-        (function() {
-            var scrollToBottom = function() { window.scrollTo(0, document.body.scrollHeight); };
-            if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', scrollToBottom);
-            } else { scrollToBottom(); }
-        })();
-        </script>
-        """
-        body = body + scroll_script
-        st.components.v1.html(body, height=600, scrolling=True)
-    except Exception as e:
-        st.error(f"Could not render notebook: {e}")
-        st.code(f"Open in Jupyter: {nb_path}")
-
-
 def _pause_request_path():
     out = st.session_state.get("run_output_dir")
     if not out:
@@ -969,27 +1208,6 @@ def _pause_response_path():
     if not out:
         return None
     return Path(out) / _PAUSE_RESPONSE_FILE
-
-
-def _pause_execute_path():
-    out = st.session_state.get("run_output_dir")
-    if not out:
-        return None
-    return Path(out) / _EXECUTE_REQUEST_FILE
-
-
-def _chat_request_path():
-    out = st.session_state.get("run_output_dir")
-    if not out:
-        return None
-    return Path(out) / _CHAT_REQUEST_FILE
-
-
-def _chat_response_path():
-    out = st.session_state.get("run_output_dir")
-    if not out:
-        return None
-    return Path(out) / _CHAT_RESPONSE_FILE
 
 
 def _chat_via_api(messages: list, output_dir: str, analysis_idx: int | None = None) -> str | None:
@@ -1064,16 +1282,10 @@ def _render_chat_box(
 
     suffix = f"_analysis_{analysis_idx}" if analysis_idx is not None else ""
     key = f"agent_chat_{output_dir}{suffix}"
-    pending_key = f"agent_chat_pending_{output_dir}{suffix}"
     pending_reply_key = f"agent_chat_pending_reply_{output_dir}{suffix}"
     if key not in st.session_state:
         st.session_state[key] = _load_chat_history(output_dir, analysis_idx)
     messages = st.session_state[key]
-    pending_prompt = st.session_state.pop(pending_key, None)
-    if pending_prompt:
-        messages.append({"role": "user", "content": pending_prompt})
-        _save_chat_history(output_dir, analysis_idx, messages)
-        st.session_state[pending_reply_key] = True
 
     # CSS — base styles + optional overlay when expanded
     _overlay_css = (
@@ -1119,7 +1331,8 @@ def _render_chat_box(
         '[data-testid="stColumn"]:has(.cv-chat-top-anchor) [data-testid="stVerticalBlockBorderWrapper"] { margin-bottom:0 !important; padding-bottom:0 !important; }'
         '[data-testid="stColumn"]:has(.cv-chat-top-anchor) [data-testid="stVerticalBlock"] { gap:0.35rem !important; }'
         '[data-testid="stColumn"]:has(.cv-chat-top-anchor) .cv-chat-anchor { display:none !important; }'
-        '[data-testid="stColumn"]:has(.cv-chat-top-anchor) iframe { display:none !important; }'
+        # Script-only st.html elements: no box, no flex gap
+        '[data-testid="stColumn"]:has(.cv-chat-top-anchor) [data-testid="stElementContainer"]:has(.cv-js) { display:none !important; }'
         # Chat box container — prominent border so it stands out on dark backgrounds
         '[data-testid="stColumn"]:has(.cv-chat-top-anchor) { background:#ffffff !important; border:2px solid #60a5fa !important; border-radius:12px !important; padding:0.75rem 0.75rem 0.25rem 0.75rem !important; box-shadow:0 0 20px rgba(96,165,250,0.6), 0 0 40px rgba(96,165,250,0.25) !important; max-height:500px !important; overflow-y:auto !important; }'
         # All text inside chat box — force dark (override dark theme)
@@ -1140,10 +1353,10 @@ def _render_chat_box(
         '</style>',
         unsafe_allow_html=True,
     )
-    st.components.v1.html(
+    _run_js(
         """<script>
         (function() {
-          const p = window.parent;
+          const p = window;
           const setInputAttrs = () => {
             p.document.querySelectorAll(
               '[data-testid="stChatInputTextArea"] textarea, .stTextInput input'
@@ -1180,8 +1393,7 @@ def _render_chat_box(
           obs.observe(p.document.body, { childList: true, subtree: true });
           setTimeout(() => obs.disconnect(), 6000);
         })();
-        </script>""",
-        height=0,
+        </script>"""
     )
 
     # Scrollable message history — user bubbles right, assistant left
@@ -1198,7 +1410,11 @@ def _render_chat_box(
                     unsafe_allow_html=True,
                 )
             else:
-                rendered = _markdown.markdown(msg["content"], extensions=["nl2br", "tables", "fenced_code"])
+                # Model output: Markdown -> HTML, then allowlist-sanitized (raw HTML in the reply
+                # must not run in the app page)
+                rendered = _sanitize_html(
+                    _markdown.markdown(msg["content"], extensions=["nl2br", "tables", "fenced_code"])
+                )
                 st.markdown(
                     f'<div style="display:flex;justify-content:flex-start;margin:4px 0">'
                     f'<div class="cv-agent-bubble" style="background:#f1f5f9;padding:8px 12px;'
@@ -1209,27 +1425,7 @@ def _render_chat_box(
         if st.session_state.get(pending_reply_key, False):
             with st.chat_message("assistant"):
                 with st.spinner("Thinking..."):
-                    reply = None
-                    req_path = _chat_request_path()
-                    resp_path = _chat_response_path()
-                    if req_path and resp_path:
-                        try:
-                            resp_path.unlink(missing_ok=True)
-                            req_path.write_text(
-                                json.dumps({"message": messages[-1]["content"], "conversation": messages[:-1]}),
-                                encoding="utf-8",
-                            )
-                            for _ in range(120):
-                                time.sleep(0.05)
-                                if resp_path.exists():
-                                    data = json.loads(resp_path.read_text(encoding="utf-8"))
-                                    reply = data.get("response", "")
-                                    resp_path.unlink(missing_ok=True)
-                                    break
-                        except Exception:
-                            pass
-                    if reply is None:
-                        reply = _chat_via_api(messages, output_dir, analysis_idx=analysis_idx)
+                    reply = _chat_via_api(messages, output_dir, analysis_idx=analysis_idx)
                     messages.append({
                         "role": "assistant",
                         "content": reply or "*(Could not get a response. Your message was saved.)*",
@@ -1247,7 +1443,7 @@ def _render_chat_box(
                 "Message", placeholder="Ask about the results…", label_visibility="collapsed"
             )
         with cols[1]:
-            submitted = st.form_submit_button("→", use_container_width=True)
+            submitted = st.form_submit_button("→", width="stretch")
     if submitted and user_input.strip():
         messages.append({"role": "user", "content": user_input.strip()})
         _save_chat_history(output_dir, analysis_idx, messages)
@@ -1257,12 +1453,12 @@ def _render_chat_box(
     # Bottom sentinel
     st.markdown('<div class="cv-chat-anchor"></div>', unsafe_allow_html=True)
     if floating:
-        st.components.v1.html(
+        _run_js(
             """
             <script>
             (function () {
               try {
-                const p = window.parent;
+                const p = window;
                 const applyFloatAll = () => {
                   // Apply floating to ALL chat columns (each tab has its own)
                   const anchors = p.document.querySelectorAll('.cv-chat-top-anchor');
@@ -1303,9 +1499,15 @@ def _render_chat_box(
               } catch (e) {}
             })();
             </script>
-            """,
-            height=0,
+            """
         )
+
+
+def _run_js(script: str) -> None:
+    """Run a <script> in the app page itself, with no visible output (replaces the deprecated
+    zero-height components.html iframes; code uses window/document directly, not window.parent).
+    The script runs when the element first renders and again only if its text changes."""
+    st.html(f'<span class="cv-js"></span>{script}', unsafe_allow_javascript=True)
 
 
 def _render_edit_mode_banner_sticky() -> None:

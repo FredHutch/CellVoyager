@@ -233,8 +233,6 @@ def _converse_resp(text, stop="end_turn"):
 
 
 def test_converse_text_and_images(monkeypatch):
-    from botocore.stub import ANY
-
     llm, stub = _converse_client(monkeypatch)
     expected = {
         "modelId": "us.anthropic.claude-sonnet-4-6",
@@ -264,7 +262,10 @@ def test_converse_structured_and_fallback(monkeypatch):
 
     # If a model rejects outputConfig, fall back to prompt JSON.
     llm2, stub2 = _converse_client(monkeypatch, "bedrock/global.amazon.ergo-1.0")
-    stub2.add_client_error("converse", service_error_code="ValidationException", service_message="unsupported")
+    stub2.add_client_error(
+        "converse", service_error_code="ValidationException",
+        service_message="This model doesn't support the outputConfig.textFormat field.",
+    )
     stub2.add_response(
         "converse", _converse_resp(json.dumps(PLAN_JSON)),
         {"modelId": ANY, "messages": ANY, "system": ANY, "inferenceConfig": ANY},

@@ -4,12 +4,43 @@ CLI entry point for CellVoyager analysis.
 import json
 import os
 import argparse
+import time
 from pathlib import Path
 from dotenv import load_dotenv
 from cellvoyager.llm import DEFAULT_MODEL, LLMConfigError, check_credentials, describe, parse_model_spec
 from cellvoyager.llm.spec import describe_aws_auth, resolve_execution_spec, resolve_research_spec
 
 load_dotenv()
+
+RUN_STATUS_FILE = ".run_status.json"
+
+
+def positive_int(value: str) -> int:
+    """argparse type: an integer >= 1."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer (>= 1), got {number}")
+    return number
+
+
+def write_run_status(output_dir, exit_code: int, error) -> None:
+    """Write <output_dir>/.run_status.json so the GUI can tell a finished run from a crash."""
+    if not output_dir:
+        return
+    try:
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        tmp = out / (RUN_STATUS_FILE + ".tmp")
+        tmp.write_text(
+            json.dumps({"exit_code": int(exit_code), "error": error, "finished_at": time.time()}),
+            encoding="utf-8",
+        )
+        os.replace(tmp, out / RUN_STATUS_FILE)
+    except Exception as e:
+        print(f"⚠️  Could not write {RUN_STATUS_FILE} in {output_dir}: {e}")
 
 
 def _check_models(args, cfg=None) -> int:
@@ -60,7 +91,7 @@ def _check_models(args, cfg=None) -> int:
     return 0
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run CellVoyager analysis agent (v2 with modular execution)")
 
     # REQUIRED arguments
@@ -86,7 +117,7 @@ def main():
         choices=["legacy", "claude"],
         default="claude",
         help="Execution module: 'legacy' = IdeaExecutor (programmatic kernel), "
-        "'claude' = ClaudeJupyterExecutor (live Jupyter + Claude Agent SDK) (default: legacy)",
+        "'claude' = ClaudeJupyterExecutor (Claude Agent SDK editing a live notebook) (default: claude)",
     )
     parser.add_argument(
         "--anthropic-api-key",
@@ -94,28 +125,12 @@ def main():
         help="Anthropic API key for the Claude execution agent (default: ANTHROPIC_API_KEY env)",
     )
 
-    # Jupyter options (for execution_mode=claude)
-    parser.add_argument(
-        "--jupyter-port",
-        type=int,
-        default=8899,
-        help="Jupyter Lab port when using claude execution (default: 8888)",
-    )
-    parser.add_argument(
-        "--jupyter-token",
-        default=None,
-        help="Jupyter token (default: CELLVOYAGER or JUPYTER_TOKEN env)",
-    )
-    parser.add_argument(
-        "--no-auto-start-jupyter",
-        action="store_true",
-        help="Do not auto-start Jupyter; assume it is already running",
-    )
-    parser.add_argument(
-        "--stop-jupyter-on-complete",
-        action="store_true",
-        help="Stop Jupyter when analysis completes (default: keep running to inspect results)",
-    )
+    # Former Jupyter server options. The claude executor runs its own kernel, so these do
+    # nothing; still accepted so existing scripts keep working.
+    parser.add_argument("--jupyter-port", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--jupyter-token", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--no-auto-start-jupyter", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--stop-jupyter-on-complete", action="store_true", help=argparse.SUPPRESS)
 
     # Optional arguments with defaults
     parser.add_argument(
@@ -124,7 +139,7 @@ def main():
         help=(
             "Hypothesis-generation model as provider/model: openai/..., anthropic/..., "
             "bedrock/<Bedrock model ID>, ollama/..., moonshot/..., openai-compatible/... "
-            f"Bare names like claude-sonnet-5-5 or gpt-5.2 also work. Default: {DEFAULT_MODEL}"
+            f"Bare names like claude-sonnet-5-5 or gpt-6.2-astra also work. Default: {DEFAULT_MODEL}"
         ),
     )
     parser.add_argument(
@@ -138,7 +153,9 @@ def main():
         help=(
             "Model for code execution. Claude mode needs an Anthropic-compatible endpoint: "
             "anthropic/<model>, bedrock/<Claude model ID>, or ollama/<model>. Legacy mode takes any "
-            "provider. Defaults to --model-name when it qualifies, else " + DEFAULT_MODEL
+            "provider. Default: --model-name (always in legacy mode; in claude mode when it can drive "
+            "the agent). Otherwise Claude Sonnet 5.5 on the same provider (Bedrock) when the hypothesis "
+            f"model is on Bedrock, else {DEFAULT_MODEL}"
         ),
     )
     parser.add_argument(
@@ -151,8 +168,9 @@ def main():
         default=None,
         help=(
             "Model for --deepresearch (needs the OpenAI or Anthropic API for web search). "
-            "Defaults to the hypothesis model when it qualifies, else openai/gpt-6.2-astra or "
-            "anthropic/claude-sonnet-5-5 depending on which key is set"
+            "Default: $DEEP_RESEARCH_MODEL if set; else the hypothesis model if it is on the "
+            "Anthropic API; else openai/gpt-6.2-astra if the hypothesis model is on the OpenAI API "
+            "or OPENAI_API_KEY is set; else anthropic/claude-sonnet-5-5 if ANTHROPIC_API_KEY is set"
         ),
     )
     parser.add_argument(
@@ -162,21 +180,29 @@ def main():
     )
     parser.add_argument(
         "--num-analyses",
-        type=int,
+        type=positive_int,
         default=1,
-        help="Number of analyses to run (default: 8)",
+        help="Number of analyses to run (default: 1)",
     )
     parser.add_argument(
         "--max-iterations",
-        type=int,
+        type=positive_int,
         default=8,
-        help="Maximum iterations per analysis (default: 6)",
+        help="Maximum iterations (steps) per analysis (default: 8)",
     )
     parser.add_argument(
         "--max-fix-attempts",
-        type=int,
+        type=positive_int,
         default=3,
         help="Maximum fix attempts per step (default: 3)",
+    )
+    parser.add_argument(
+        "--max-turns",
+        type=positive_int,
+        default=None,
+        metavar="N",
+        help="Claude mode: maximum agent turns per analysis "
+        "(default: max(60, 30 x --max-iterations); interactive runs use about 10 turns per step)",
     )
     parser.add_argument(
         "--output-home",
@@ -232,7 +258,7 @@ def main():
     )
     parser.add_argument(
         "--intervene-every",
-        type=int,
+        type=positive_int,
         default=1,
         metavar="N",
         help="When interactive: show edit screen every N steps (default 1 = every step).",
@@ -249,52 +275,71 @@ def main():
     )
     parser.add_argument(
         "--resume-analysis-idx",
-        type=int,
+        type=positive_int,
         default=1,
         help="Analysis index (1-based) to resume (default 1).",
     )
     parser.add_argument(
         "--resume-intervene-every",
-        type=int,
+        type=positive_int,
         default=None,
         help="Override intervene_every for resume (e.g. 999 to run to completion without pausing).",
     )
+    return parser
 
-    args = parser.parse_args()
 
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    # Known output dir for .run_status.json; `status` collects the error and, once the agent
+    # exists, its output dir (when --output-dir wasn't given).
+    status = {"error": None, "output_dir": args.resume_output_dir if args.resume else args.output_dir}
+    exit_code = 1
+    try:
+        exit_code = _run(args, status)
+        return exit_code
+    except BaseException as e:
+        status["error"] = status["error"] or f"{type(e).__name__}: {e}"
+        raise
+    finally:
+        if exit_code != 0 and not status["error"]:
+            status["error"] = f"exited with code {exit_code}"
+        write_run_status(status["output_dir"], exit_code, status["error"] if exit_code != 0 else None)
+
+
+def _fail(status, message: str) -> int:
+    print(f"❌ Error: {message}")
+    status["error"] = message
+    return 1
+
+
+def _run(args, status) -> int:
     openai_api_key = os.getenv("OPENAI_API_KEY")  # only used by older DeepResearch callers
 
     # Resume mode: handle separately before normal validation
     if args.resume:
         if not args.resume_output_dir:
-            print("❌ Error: --resume-output-dir required when using --resume")
-            return 1
+            return _fail(status, "--resume-output-dir required when using --resume")
         out_dir = Path(args.resume_output_dir)
         config_path = out_dir / ".run_config.json"
         if not config_path.exists():
-            print("❌ Error: No run config found. Run config is created when starting from the GUI.")
-            return 1
+            return _fail(status, "No run config found. Run config is created when starting from the GUI.")
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
         notebook_path = out_dir / f"{cfg['analysis_name']}_analysis_{args.resume_analysis_idx}.ipynb"
         if not notebook_path.exists():
-            print(f"❌ Error: Notebook not found: {notebook_path}")
-            return 1
+            return _fail(status, f"Notebook not found: {notebook_path}")
         exec_mode = cfg.get("execution_mode", "claude")
         if exec_mode != "claude":
-            print("❌ Error: Resume only supports execution_mode=claude")
-            return 1
+            return _fail(status, "Resume only supports execution_mode=claude")
         cfg["use_deepresearch"] = False  # resume never re-runs the research step
         if _check_models(args, cfg):
+            status["error"] = "Model configuration or credentials check failed (see output above)"
             return 1
         intervene = args.resume_intervene_every if args.resume_intervene_every is not None else cfg.get("intervene_every", 1)
         print("🔄 Resume mode: restoring kernel state, then entering interactive mode...")
         resume_exec_kwargs = {
-            "jupyter_port": args.jupyter_port,
-            "jupyter_token": args.jupyter_token,
-            "auto_start_jupyter": not args.no_auto_start_jupyter,
-            "stop_jupyter_on_complete": args.stop_jupyter_on_complete,
             "interactive_mode": True,
             "intervene_every": intervene,
+            "max_turns": args.max_turns,
         }
         from cellvoyager.agent import AnalysisAgentV2
 
@@ -330,25 +375,26 @@ def main():
             return 0
         except KeyboardInterrupt:
             print("\n⚠️ Resume interrupted by user")
+            status["error"] = "Resume interrupted by user"
             return 1
         except Exception as e:
             print(f"❌ Error during resume: {e}")
+            status["error"] = f"Error during resume: {e}"
             return 1
 
     # Check if required files exist
     if not os.path.exists(args.h5ad_path):
-        print(f"❌ Error: H5AD file not found: {args.h5ad_path}")
-        return 1
+        return _fail(status, f"H5AD file not found: {args.h5ad_path}")
 
     if not os.path.exists(args.paper_path):
-        print(f"❌ Error: Paper summary file not found: {args.paper_path}")
-        return 1
+        return _fail(status, f"Paper summary file not found: {args.paper_path}")
 
     print("🚀 Starting CellVoyager Analysis Agent (v2)")
     print(f"   H5AD file: {args.h5ad_path}")
     print(f"   Paper summary: {args.paper_path}")
     print(f"   Analysis name: {args.analysis_name}")
     if _check_models(args):
+        status["error"] = "Model configuration or credentials check failed (see output above)"
         return 1
     print(f"   Number of analyses: {args.num_analyses}")
     print(f"   Max iterations: {args.max_iterations}")
@@ -357,21 +403,19 @@ def main():
     print(f"   VLM: {'❌' if args.no_vlm else '✅'}")
     print(f"   Documentation: {'❌' if args.no_documentation else '✅'}")
     if args.execution_mode == "claude":
-        print(f"   Jupyter port: {args.jupyter_port}")
-        print(f"   Auto-start Jupyter: {'❌' if args.no_auto_start_jupyter else '✅'}")
+        from cellvoyager.execution.claude import default_max_turns
+
         print(f"   Interactive mode: {'✅' if args.interactive else '❌'}")
+        print(f"   Max agent turns per analysis: {args.max_turns or default_max_turns(args.max_iterations)}")
     print()
 
     # Execution kwargs for Claude mode
     execution_kwargs = {}
     if args.execution_mode == "claude":
         execution_kwargs = {
-            "jupyter_port": args.jupyter_port,
-            "jupyter_token": args.jupyter_token,
-            "auto_start_jupyter": not args.no_auto_start_jupyter,
-            "stop_jupyter_on_complete": args.stop_jupyter_on_complete,
             "interactive_mode": args.interactive,
             "intervene_every": args.intervene_every,
+            "max_turns": args.max_turns,
         }
 
     from cellvoyager.agent import AnalysisAgentV2
@@ -403,6 +447,7 @@ def main():
         anthropic_api_key=args.anthropic_api_key,
         **execution_kwargs,
     )
+    status["output_dir"] = status["output_dir"] or agent.output_dir
 
     try:
         print("🔬 Running analyses...")
@@ -411,9 +456,11 @@ def main():
         return 0
     except KeyboardInterrupt:
         print("\n⚠️ Analysis interrupted by user")
+        status["error"] = "Analysis interrupted by user"
         return 1
     except Exception as e:
         print(f"❌ Error during analysis: {e}")
+        status["error"] = f"Error during analysis: {e}"
         return 1
 
 

@@ -1,3 +1,5 @@
+import argparse
+import ast
 import pandas as pd
 import json
 import os
@@ -10,16 +12,26 @@ load_dotenv()
 openai.api_key = os.getenv("OPENAI_API_KEY")
 client = openai.OpenAI()
 
+DEFAULT_MODELS = ['gpt-4o', 'o3-mini']  # base LLMs evaluated in the paper
+
 def parse_response(response):
-    if isinstance(response, str):
-        response = response.replace('```json', '').replace('```', '').strip()
-        parsed = json.loads(response)
-    elif isinstance(response, list):
-        parsed = []
-        for r in response:
-            r = r.replace('```json', '').replace('```', '').strip()
-            r = json.loads(r)
-            parsed.append(r)
+    # A reply that isn't valid JSON is reported and stored as None, so one bad reply doesn't lose
+    # the whole run. Its raw text stays in the raw_response column; run_llm_judge.py treats the
+    # row as having no proposed analyses unless you fix parsed_response by hand.
+    parsed = None
+    try:
+        if isinstance(response, str):
+            response = response.replace('```json', '').replace('```', '').strip()
+            parsed = json.loads(response)
+        elif isinstance(response, list):
+            parsed = []
+            for r in response:
+                r = r.replace('```json', '').replace('```', '').strip()
+                r = json.loads(r)
+                parsed.append(r)
+    except (json.JSONDecodeError, AttributeError, TypeError) as e:
+        print(f"Failed to parse response ({e}): {response}")
+        return None
     return parsed
 
 def run_cellbench(csv_path, model_name, run_idx):
@@ -28,7 +40,7 @@ def run_cellbench(csv_path, model_name, run_idx):
         print(f"File {save_path} already exists. Skipping...")
         return
     df = pd.read_csv(csv_path)
-    df['analyses_full'] = df['analyses_full'].apply(eval)
+    df['analyses_full'] = df['analyses_full'].apply(ast.literal_eval)
 
     df['raw_response'] = None
     for idx, row in tqdm(df.iterrows(), total=len(df)):
@@ -65,12 +77,24 @@ Give your answer in the form of a list of exactly {len(row['analyses_full'])} JS
     df.to_csv(save_path, index=False)
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Run base LLMs on CellBench 3 times each; replies are saved in responses/. "
+        "Run from the CellBench directory; calls the OpenAI API directly (needs OPENAI_API_KEY)."
+    )
+    parser.add_argument(
+        '--models',
+        nargs='+',
+        default=DEFAULT_MODELS,
+        help=f"OpenAI models to run (default: {' '.join(DEFAULT_MODELS)})",
+    )
+    args = parser.parse_args()
+
     csv_path = 'data/cellbench_50.csv'
 
     os.makedirs('responses', exist_ok=True)
 
     # Run for each model and run replicate
-    for model_name in ['gpt-4o', 'o3-mini']:
+    for model_name in args.models:
         for run_idx in range(0, 3):
             run_cellbench(csv_path, model_name, run_idx)
 

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 
-from cellvoyager.llm.base import LLMClient, NativeStructuredFailed, content_text
+from cellvoyager.llm.base import LLMClient, NativeStructuredFailed, content_text, is_output_format_error, parse_native
 from cellvoyager.llm.errors import LLMError, LLMRefusal
 from cellvoyager.llm.spec import ModelSpec, aws_region
+from cellvoyager.llm.structured import strict_json_schema
 
 DEFAULT_MAX_TOKENS = 16000
 
@@ -21,6 +22,19 @@ _FALLBACK_MODELS = {
     "claude-sonnet-5-5",
 }
 _FALLBACK_BETA = "server-side-fallback-2026-07-01"
+_TRUNCATED_STOPS = {"max_tokens", "model_context_window_exceeded"}
+
+
+def _output_format(schema) -> dict:
+    """The output_config.format for a pydantic model, built with the SDK's own schema transform
+    (the same one messages.parse() uses: unsupported keywords move into descriptions)."""
+    import anthropic
+
+    try:
+        json_schema = anthropic.transform_schema(schema)
+    except (AttributeError, TypeError, ValueError):  # older SDK, or a schema it can't transform
+        json_schema = strict_json_schema(schema, api=True)
+    return {"type": "json_schema", "schema": json_schema}
 
 
 class AnthropicClient(LLMClient):
@@ -38,15 +52,16 @@ class AnthropicClient(LLMClient):
             # credentials (SSO, assumed roles) are re-read on each request, so long runs keep working.
             self.client = anthropic.AnthropicBedrockMantle(
                 aws_region=aws_region(),
-                base_url=spec.base_url,
+                base_url=spec.resolved_base_url(),
                 timeout=timeout,
                 max_retries=3,
             )
             self.public_api = False
         else:
             client_kwargs: dict = {"timeout": timeout, "max_retries": 3}
-            if spec.base_url:
-                client_kwargs["base_url"] = spec.base_url
+            base_url = spec.resolved_base_url()  # --base-url or ANTHROPIC_BASE_URL, without a trailing /v1
+            if base_url:
+                client_kwargs["base_url"] = base_url
             self.public_api = spec.uses_anthropic_public_api
             if not self.public_api and not (
                 os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
@@ -104,7 +119,9 @@ class AnthropicClient(LLMClient):
             explanation = getattr(details, "explanation", None)
             raise LLMRefusal(f"{self.spec.id} declined the request (category={category}): {explanation or ''}".strip())
         text = "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text")
-        if resp.stop_reason == "max_tokens" and not (allow_truncated and text.strip()):
+        if resp.stop_reason in _TRUNCATED_STOPS and not (allow_truncated and text.strip()):
+            if resp.stop_reason == "model_context_window_exceeded":
+                raise LLMError(f"{self.spec.id}: the conversation filled the model's context window")
             raise LLMError(
                 f"{self.spec.id}: output hit max_tokens; raise CELLVOYAGER_MAX_OUTPUT_TOKENS (currently "
                 f"{self.max_output_tokens or DEFAULT_MAX_TOKENS})"
@@ -119,14 +136,15 @@ class AnthropicClient(LLMClient):
 
     def _complete_native_structured(self, system, messages, schema, max_tokens):
         an = self._anthropic
+        kw = self._kwargs(system, messages, max_tokens)
+        kw["output_config"] = {**kw.get("output_config", {}), "format": _output_format(schema)}
         try:
-            resp = self._messages.parse(output_format=schema, **self._kwargs(system, messages, max_tokens))
-        except an.BadRequestError as e:
-            raise NativeStructuredFailed(f"BadRequestError: {e}", permanent=True) from e
-        except ValueError as e:  # the endpoint ignored the schema and returned non-JSON
-            raise NativeStructuredFailed(str(e), permanent=not self.public_api) from e
-        self._check(resp)
-        parsed = getattr(resp, "parsed_output", None)
-        if parsed is None:
-            raise NativeStructuredFailed("no parsed output in the response")
-        return parsed
+            # create(), not parse(): parse() validates the JSON before the stop reason can be
+            # checked, so a refusal or a reply cut off at max_tokens would look like bad JSON.
+            resp = self._messages.create(**kw)
+        except (an.BadRequestError, an.UnprocessableEntityError) as e:
+            if is_output_format_error(getattr(e, "message", None)):
+                raise NativeStructuredFailed(f"{type(e).__name__}: {e}", permanent=True) from e
+            raise  # e.g. prompt too long: not a structured-output problem
+        text = self._check(resp)  # refusal -> LLMRefusal; max_tokens -> LLMError
+        return parse_native(schema, text)

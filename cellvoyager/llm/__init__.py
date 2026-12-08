@@ -7,7 +7,7 @@
 
 See cellvoyager/llm/spec.py for the supported providers and model spec format.
 """
-from cellvoyager.llm.base import LLMClient, get_client, image_part, text_part
+from cellvoyager.llm.base import LLMClient, clear_client_cache, get_client, image_part, text_part
 from cellvoyager.llm.errors import LLMConfigError, LLMError, LLMRefusal, StructuredOutputError
 from cellvoyager.llm.spec import (
     DEFAULT_MODEL,
@@ -28,6 +28,7 @@ __all__ = [
     "ModelSpec",
     "StructuredOutputError",
     "check_credentials",
+    "clear_client_cache",
     "describe",
     "get_client",
     "image_part",
