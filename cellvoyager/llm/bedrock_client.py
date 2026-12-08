@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 
 from cellvoyager.llm.base import (
@@ -11,6 +12,7 @@ from cellvoyager.llm.base import (
     NativeStructuredFailed,
     content_text,
     is_output_format_error,
+    output_limit_from_error,
     parse_native,
     strip_think,
 )
@@ -18,9 +20,13 @@ from cellvoyager.llm.errors import LLMConfigError, LLMError, LLMRefusal
 from cellvoyager.llm.spec import ModelSpec, aws_region
 from cellvoyager.llm.structured import schema_name, strict_json_schema
 
+log = logging.getLogger("cellvoyager.llm")
+
 # Default maxTokens by model family (substring of the model ID). Other models use their own default.
-# Ergo always reasons and its reasoning counts against maxTokens (AWS recommends at least 8,192).
-_DEFAULT_MAX_TOKENS = {"anthropic.claude": 16000, "amazon.ergo": 32000}
+# Requests are streamed (ConverseStream), so a large ceiling can't run into the read timeout, and
+# you only pay for the tokens actually generated. Ergo always reasons, and its reasoning counts
+# against maxTokens.
+_DEFAULT_MAX_TOKENS = {"anthropic.claude": 64000, "amazon.ergo": 64000}
 _REFUSAL_STOPS = {"guardrail_intervened", "content_filtered"}
 _TRUNCATED_STOPS = {"max_tokens", "model_context_window_exceeded"}
 
@@ -43,13 +49,16 @@ class BedrockConverseClient(LLMClient):
             "bedrock-runtime",
             region_name=region,
             endpoint_url=spec.base_url,
-            # The first structured-output request with a new schema can take ~90 s to compile.
+            # With streaming the read timeout applies between chunks. The first structured-output
+            # request with a new schema can take ~90 s to compile before the first chunk.
             config=Config(
                 read_timeout=int(os.environ.get("CELLVOYAGER_LLM_TIMEOUT", "600")),
                 connect_timeout=15,
                 retries={"max_attempts": 6, "mode": "adaptive"},
             ),
         )
+        self._streaming = True  # turned off for a model that doesn't support ConverseStream
+        self._output_cap: int | None = None  # the model's real output limit, once an error reveals it
 
     @staticmethod
     def _convert(messages: list[dict]) -> list[dict]:
@@ -74,6 +83,8 @@ class BedrockConverseClient(LLMClient):
         if system:
             kw["system"] = [{"text": system}]
         mt = max_tokens or self.max_output_tokens or _default_max_tokens(self.model)
+        if mt and self._output_cap:
+            mt = min(mt, self._output_cap)
         if mt:
             kw["inferenceConfig"] = {"maxTokens": mt}
         output_config: dict = {}
@@ -83,11 +94,56 @@ class BedrockConverseClient(LLMClient):
             output_config["textFormat"] = output_format
         if output_config:
             kw["outputConfig"] = output_config
-        resp = self.client.converse(**kw)
+        resp = self._send(kw)
         stop = resp.get("stopReason")
         if stop in _REFUSAL_STOPS:
             raise LLMRefusal(f"{self.spec.id}: response blocked ({stop})")
         return resp
+
+    def _send(self, kw: dict) -> dict:
+        """Send a Converse request, streamed where the model supports it. If the model's output
+        limit is below maxTokens, retry once at that limit and remember it."""
+        exc = self._botocore_exceptions
+        try:
+            return self._converse(kw)
+        except exc.ClientError as e:
+            error = e.response.get("Error", {})
+            if error.get("Code") != "ValidationException":
+                raise
+            message = error.get("Message") or ""
+            requested = kw.get("inferenceConfig", {}).get("maxTokens")
+            cap = output_limit_from_error(message, requested) if requested else None
+            if cap is not None:
+                log.warning("%s: model allows at most %d output tokens; using that limit", self.spec.id, cap)
+                self._output_cap = cap
+                return self._converse({**kw, "inferenceConfig": {**kw["inferenceConfig"], "maxTokens": cap}})
+            if self._streaming and "stream" in message.lower():
+                log.warning("%s: streaming isn't supported; using non-streaming Converse", self.spec.id)
+                self._streaming = False
+                return self._converse(kw)
+            raise
+
+    def _converse(self, kw: dict) -> dict:
+        """ConverseStream, collected into the same shape converse() returns. Streaming keeps a
+        long generation from running into the read timeout."""
+        if not self._streaming:
+            return self.client.converse(**kw)
+        resp = self.client.converse_stream(**kw)
+        text, stop, usage = [], None, None
+        for event in resp["stream"]:
+            if "contentBlockDelta" in event:
+                delta = event["contentBlockDelta"].get("delta", {})
+                if "text" in delta:
+                    text.append(delta["text"])
+            elif "messageStop" in event:
+                stop = event["messageStop"].get("stopReason")
+            elif "metadata" in event:
+                usage = event["metadata"].get("usage")
+        return {
+            "output": {"message": {"role": "assistant", "content": [{"text": "".join(text)}]}},
+            "stopReason": stop,
+            "usage": usage,
+        }
 
     @staticmethod
     def _text(resp: dict) -> str:

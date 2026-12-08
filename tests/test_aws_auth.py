@@ -6,7 +6,7 @@ from cellvoyager.llm import base, check_credentials, get_client, parse_model_spe
 from cellvoyager.llm.claude_code import claude_code_settings
 from cellvoyager.llm.spec import _sts_client as _REAL_STS_CLIENT
 from cellvoyager.llm.spec import describe_aws_auth
-from tests.conftest import Recorder
+from tests.conftest import Recorder, use_real_converse_stream
 
 CONVERSE = "bedrock/us.anthropic.claude-haiku-5-5"
 MANTLE = "bedrock/anthropic.claude-haiku-4-5"
@@ -48,13 +48,14 @@ class _Sent(Exception):
 def converse_headers():
     """Headers boto3 would send for a Converse call (request intercepted before sending)."""
     llm = get_client(CONVERSE)
+    use_real_converse_stream(llm)
     captured = {}
 
     def stop(request, **kwargs):
         captured.update(request.headers)
         raise _Sent()
 
-    llm.client.meta.events.register("before-send.bedrock-runtime.Converse", stop)
+    llm.client.meta.events.register("before-send.bedrock-runtime.ConverseStream", stop)
     with pytest.raises(_Sent):
         llm.complete("hi")
     return {k.lower(): (v.decode() if isinstance(v, bytes) else v) for k, v in captured.items()}

@@ -150,7 +150,8 @@ def test_anthropic_text_with_fallbacks_and_images(monkeypatch):
     assert "server-side-fallback-2026-07-01" in req.headers.get("anthropic-beta", "")
     body = rec.body()
     assert body["fallbacks"] == "default"
-    assert body["max_tokens"] == 16000
+    assert body["max_tokens"] == 64000
+    assert body["stream"] is True
     assert body["system"] == "sys"
     assert [p["type"] for p in body["messages"][0]["content"]] == ["image", "text"]
     assert "temperature" not in body
@@ -241,7 +242,7 @@ def test_converse_text_and_images(monkeypatch):
             {"image": {"format": "png", "source": {"bytes": base64.b64decode(PNG)}}},
         ]}],
         "system": [{"text": "sys"}],
-        "inferenceConfig": {"maxTokens": 16000},
+        "inferenceConfig": {"maxTokens": 64000},
     }
     stub.add_response("converse", _converse_resp("seen"), expected)
     with stub:
@@ -255,7 +256,7 @@ def test_converse_structured_and_fallback(monkeypatch):
     llm, stub = _converse_client(monkeypatch, "bedrock/us.amazon.ergo-1.0")
     stub.add_response(
         "converse", _converse_resp(json.dumps(PLAN_JSON)),
-        {"modelId": ANY, "messages": ANY, "inferenceConfig": {"maxTokens": 32000}, "outputConfig": ANY},
+        {"modelId": ANY, "messages": ANY, "inferenceConfig": {"maxTokens": 64000}, "outputConfig": ANY},
     )
     with stub:
         assert llm.complete_structured("plan", Plan).hypothesis == "h"
@@ -314,7 +315,7 @@ def test_converse_ergo_defaults_and_reasoning_blocks(monkeypatch):
     monkeypatch.setattr(llm.client, "converse", fake_converse)
     assert llm.complete("q") == "final answer"
     assert captured["modelId"] == "us.amazon.ergo-1.0"
-    assert captured["inferenceConfig"] == {"maxTokens": 32000}
+    assert captured["inferenceConfig"] == {"maxTokens": 64000}
     assert "outputConfig" not in captured
 
     monkeypatch.setenv("CELLVOYAGER_REASONING_EFFORT", "low")

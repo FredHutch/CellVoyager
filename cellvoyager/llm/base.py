@@ -62,6 +62,22 @@ def is_output_format_error(*details) -> bool:
     return any(hint in text for hint in _FORMAT_ERROR_HINTS)
 
 
+_INT = re.compile(r"\d[\d,]*")
+_OUTPUT_LIMIT_HINTS = ("max_tokens", "maxtokens", "max tokens", "maximum tokens", "output tokens")
+
+
+def output_limit_from_error(message: str | None, requested: int) -> int | None:
+    """If an API error says the requested output limit is above the model's maximum (e.g.
+    "max_tokens: 64000 > 32000, which is the maximum allowed ..."), return that maximum."""
+    if not message or not requested:
+        return None
+    if not any(hint in message.lower() for hint in _OUTPUT_LIMIT_HINTS):
+        return None
+    numbers = [int(n.replace(",", "")) for n in _INT.findall(message)]
+    smaller = [n for n in numbers if 1024 <= n < requested]
+    return max(smaller) if smaller else None
+
+
 def parse_native(schema: type[T], text: str) -> T:
     """Validate a native structured-output reply locally. A reply that doesn't match raises
     NativeStructuredFailed (not permanent), so this request falls back to JSON-in-prompt mode."""
