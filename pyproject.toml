@@ -1,0 +1,48 @@
+# Dependencies for uv (`uv sync`) and for requirements.txt (generated from uv.lock).
+# environment.yml lists the same packages for conda; tests/test_dependencies.py checks they match.
+
+[project]
+name = "cellvoyager"
+version = "2.0.0"
+description = "An AI agent that explores single-cell RNA-seq datasets"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pandas",
+    "matplotlib",
+    "seaborn",
+    "anndata",
+    "scanpy",
+    "igraph",
+    "leidenalg",
+    "h5py",
+    "pillow",
+    "nbformat",
+    "nbconvert",
+    "ipykernel",
+    "jupyter-client",          # kernel management for both execution modes
+    "tqdm",                    # used by the CellBench scripts
+    "python-dotenv",
+    "markdown",                # used by the GUI
+    "psutil",                  # used by the GUI
+    "nh3",                     # used by the GUI
+    "pydantic>=2",
+    "boto3>=1.42",             # Amazon Bedrock (Converse API, structured outputs)
+    "openai>=2.47",            # OpenAI Responses API + OpenAI-compatible servers
+    "anthropic[bedrock]>=1.0", # Claude API, Anthropic-compatible servers, Claude in Amazon Bedrock
+    "claude-agent-sdk>=0.2",   # Claude execution agent
+    "mcp",                     # notebook tools server (1.x and 2.x both supported)
+    "streamlit>=1.68",         # st.html(unsafe_allow_javascript=...) used by the GUI
+    "streamlit-extras",
+    "streamlit-ace",           # optional code editor in the GUI (falls back to a plain text box)
+]
+
+[dependency-groups]
+dev = ["pytest"]               # test suite: uv run pytest
+
+[tool.uv]
+# CellVoyager runs from the repository (run_cellvoyager.py, gui/app.py); it isn't installed as a package
+package = false

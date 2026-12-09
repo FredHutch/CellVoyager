@@ -593,3 +593,65 @@ def test_pages_render_without_deprecation_warnings(gui_dirs, run_dir, live_run, 
     for at in (home, done, running, paused):
         assert not _errors(at)
     assert deprecations == []
+
+
+def test_default_models_come_from_env(gui_dirs, monkeypatch):
+    monkeypatch.setenv("CELLVOYAGER_MODEL", "ollama/deepseek-v4.1-flash:cloud")
+    monkeypatch.setenv("CELLVOYAGER_EXECUTION_MODEL", "ollama/glm-5.3-flash:cloud")
+    at = AppTest.from_file(APP, default_timeout=TIMEOUT).run()
+    assert not at.exception
+    assert at.session_state["home_model_name"] == "ollama/deepseek-v4.1-flash:cloud"
+    assert at.session_state["home_execution_model"] == "ollama/glm-5.3-flash:cloud"
+
+
+def test_launch_env_drops_default_model_vars(monkeypatch):
+    # The GUI passes its model choices as flags; the .env defaults must not override them.
+    monkeypatch.setenv("CELLVOYAGER_MODEL", "ollama/x")
+    monkeypatch.setenv("CELLVOYAGER_EXECUTION_MODEL", "ollama/y")
+    env = gc._run_env(True)
+    assert "CELLVOYAGER_MODEL" not in env and "CELLVOYAGER_EXECUTION_MODEL" not in env
+
+
+def test_run_phase_from_log():
+    assert gc._run_phase("") == "Starting the run…"
+    head = "🚀 Starting CellVoyager Analysis Agent (v2)\n   Self-critique: ✅\n"
+    assert "metadata" in gc._run_phase(head + "Loading h5ad metadata for summarization (no full AnnData load)...\n")
+    assert "DeepResearch" in gc._run_phase(head + "Loading h5ad metadata...\nRunning DeepResearch with OpenAI...\n")
+    plan = gc._run_phase(head + "Loading h5ad metadata...\n🔬 Running analyses...\n🧠 Generating new analysis idea...\n")
+    assert "analysis plan for Analysis 1" in plan and "self-critique" in plan
+    no_critique = gc._run_phase(head.replace("✅", "❌") + "🧠 Generating new analysis idea...\n")
+    assert "self-critique" not in no_critique
+    ready = gc._run_phase(head + "🧠 Generating new analysis idea...\n🚀 Generated Initial Analysis Plan for Analysis 1\n")
+    assert "Starting the notebook for Analysis 1" in ready
+    second = gc._run_phase(head + "🚀 Generated Initial Analysis Plan for Analysis 1\n✅ Completed Analysis 1\n🧠 Generating new analysis idea...\n")
+    assert "Analysis 2" in second
+    assert "since the run started" in gc._run_phase(head, started_at=time.time() - 75)
+    assert "1m 15s" in gc._run_phase(head, started_at=time.time() - 75)
+
+
+def test_home_asks_before_stopping_a_live_run(run_dir, live_run):
+    proc = live_run()
+    at = _analysis(run_dir, run_pid=proc.pid, run_started=True).run()
+    next(b for b in at.sidebar.button if b.label == "← Home").click().run()
+    assert any("Going Home stops it" in w.value for w in at.sidebar.warning)
+    assert proc.poll() is None  # nothing stopped yet
+    next(b for b in at.sidebar.button if b.label == "Keep running").click().run()
+    assert not any("Going Home stops it" in w.value for w in at.sidebar.warning)
+    assert proc.poll() is None
+    next(b for b in at.sidebar.button if b.label == "← Home").click().run()
+    next(b for b in at.sidebar.button if b.label == "Stop and go Home").click().run()
+    proc.wait(timeout=10)  # the run was stopped
+
+
+@pytest.mark.parametrize("num_analyses", [1, 2])
+def test_running_view_shows_planning_phase(run_dir, live_run, num_analyses):
+    for nb in run_dir.glob("*.ipynb"):
+        nb.unlink()  # planning: no notebook yet
+    proc = live_run()
+    (run_dir / ".run_log").write_text(
+        "🚀 Starting CellVoyager Analysis Agent (v2)\n   Self-critique: ✅\n"
+        "Loading h5ad metadata for summarization (no full AnnData load)...\n🧠 Generating new analysis idea...\n"
+    )
+    at = _analysis(run_dir, run_pid=proc.pid, run_started=True, run_num_analyses=num_analyses).run()
+    assert not _errors(at)
+    assert any("Generating the analysis plan for Analysis 1" in i.value for i in at.info)

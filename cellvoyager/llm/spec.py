@@ -34,6 +34,18 @@ from cellvoyager.llm.errors import LLMConfigError
 PROVIDERS = ("openai", "anthropic", "bedrock", "ollama", "moonshot", "openai-compatible")
 
 DEFAULT_MODEL = "anthropic/claude-sonnet-5-5"
+
+
+def default_model() -> str:
+    """The default hypothesis model: $CELLVOYAGER_MODEL (e.g. set in .env), else DEFAULT_MODEL.
+    Read at call time so a .env loaded after import still applies."""
+    return os.environ.get("CELLVOYAGER_MODEL", "").strip() or DEFAULT_MODEL
+
+
+def default_execution_model() -> str | None:
+    """The default execution model: $CELLVOYAGER_EXECUTION_MODEL, else None (meaning: the
+    hypothesis model when it can drive the execution agent)."""
+    return os.environ.get("CELLVOYAGER_EXECUTION_MODEL", "").strip() or None
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1"
 OPENAI_PUBLIC_HOST = "api.openai.com"

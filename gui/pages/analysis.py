@@ -488,8 +488,8 @@ with st.sidebar:
     if SIDEBAR_LOGO.exists():
         st.image(str(SIDEBAR_LOGO), width="stretch")
     st.divider()
-    if st.button("← Home", width="stretch", help="Return to home screen. The analysis will be stopped if running."):
-        if g._has_live_run():
+    def _go_home(stop_run: bool = False):
+        if stop_run and g._has_live_run():
             g._kill_analysis(show_interactive_edit=False)
         # Ensure this run appears in session history so it shows up in Past Runs
         _cur_dir = st.session_state.get("run_output_dir")
@@ -519,6 +519,24 @@ with st.sidebar:
         st.session_state.run_output_dir = None
         st.session_state.pop("run_error", None)
         st.switch_page("app.py")
+
+    if st.button("← Home", width="stretch", help="Return to the home screen. If an analysis is running, you'll be asked to confirm, because going Home stops it."):
+        if g._has_live_run():
+            st.session_state["_confirm_home"] = True
+        else:
+            _go_home()
+    if st.session_state.get("_confirm_home"):
+        if not g._has_live_run():
+            st.session_state.pop("_confirm_home", None)
+        else:
+            st.warning("This analysis is still running (or paused for your feedback). Going Home stops it; you can reopen it later from Past Runs on the home screen.")
+            _yes, _no = st.columns(2)
+            if _yes.button("Stop and go Home", key="_confirm_home_yes", type="primary", width="stretch"):
+                st.session_state.pop("_confirm_home", None)
+                _go_home(stop_run=True)
+            if _no.button("Keep running", key="_confirm_home_no", width="stretch"):
+                st.session_state.pop("_confirm_home", None)
+                st.rerun()
     st.divider()
     if g._has_live_run():
         st.session_state.pop("_resume_restoring", None)  # clear transitional restoring state
@@ -682,8 +700,13 @@ def _running_view():
                             nb_path, editable=False,
                             save_snapshot=True, output_dir=run_output_dir,
                         )
+                    elif analysis_idx > current:
+                        st.info("Pending")
                     else:
-                        st.info("Pending" if analysis_idx > current else "In progress...")
+                        st.info(
+                            g._run_phase(output_text, g._run_started_at(run_output_dir)) or "In progress...",
+                            icon="⏳",
+                        )
         else:
             notebooks = g._collect_notebooks(run_output_dir)
             if notebooks:
@@ -694,7 +717,11 @@ def _running_view():
                         save_snapshot=True, output_dir=run_output_dir,
                     )
             else:
-                st.info("Notebooks will appear here as they are created.")
+                st.info(
+                    g._run_phase(output_text, g._run_started_at(run_output_dir))
+                    or "Notebooks will appear here as they are created.",
+                    icon="⏳",
+                )
 
     proc_done = proc is not None and proc.poll() is not None
     run_pid = st.session_state.get("run_pid")
