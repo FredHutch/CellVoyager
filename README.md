@@ -6,7 +6,7 @@ CellVoyager is an AI agent that explores single-cell RNA-seq datasets. Given an 
 
 This is a fork of [zou-group/CellVoyager](https://github.com/zou-group/CellVoyager) with multi-provider LLM support (OpenAI, Anthropic, AWS Bedrock, Ollama and compatible endpoints).
 
-New to CellVoyager? The [tutorial](docs/tutorial.md) walks through a complete run on the example COVID-19 dataset: installing, setting up a model, downloading the data, what to enter in each field, and steering the agent.
+New to CellVoyager? The [tutorial](docs/tutorial.md) walks through a complete run on the example COVID-19 dataset with Claude Sonnet 5.5 on Amazon Bedrock: installing, setting up Bedrock, downloading the data, what to enter in each field, and steering the agent.
 
 # Installation
 
@@ -45,8 +45,8 @@ With no model options, CellVoyager uses `anthropic/claude-sonnet-5-5` for everyt
 
 ```dotenv
 # Default models (optional; any provider/model string)
-# CELLVOYAGER_MODEL=ollama/deepseek-v4.1-flash:cloud
-# CELLVOYAGER_EXECUTION_MODEL=ollama/glm-5.3-flash:cloud
+# CELLVOYAGER_MODEL=bedrock/us.anthropic.claude-sonnet-5-5
+# CELLVOYAGER_EXECUTION_MODEL=bedrock/us.anthropic.claude-opus-5-5
 
 # Anthropic API (the default models)
 ANTHROPIC_API_KEY=sk-ant-...
@@ -194,7 +194,7 @@ Ollama (local models or Ollama cloud models), for both roles:
 python run_cellvoyager.py --model-name ollama/qwen3-coder --h5ad-path data.h5ad --paper-path summary.txt
 ```
 
-Pull the model first (`ollama pull qwen3-coder`). Cloud models (names ending in `cloud`, such as `deepseek-v4.1-flash:cloud`) run on ollama.com through your local Ollama server: run `ollama signin` once, then `ollama pull` the model. The [tutorial](docs/tutorial.md) runs the example dataset this way.
+Pull the model first (`ollama pull qwen3-coder`). Cloud models (names ending in `cloud`) run on ollama.com through your local Ollama server: run `ollama signin` once, then `ollama pull` the model.
 
 vLLM, LM Studio, or a company gateway that speaks the OpenAI API, with the legacy executor:
 
