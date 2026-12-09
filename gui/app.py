@@ -23,7 +23,14 @@ import streamlit as st
 
 import gui.common as g
 from cellvoyager.llm import DEFAULT_MODEL, LLMConfigError, check_credentials, describe, parse_model_spec
-from cellvoyager.llm.spec import describe_aws_auth, ollama_host, resolve_execution_spec, resolve_research_spec
+from cellvoyager.llm.spec import (
+    default_execution_model,
+    default_model,
+    describe_aws_auth,
+    ollama_host,
+    resolve_execution_spec,
+    resolve_research_spec,
+)
 
 # Per-session defaults (every browser session / reload needs them, not just the first one)
 g.init_session_state()
@@ -762,7 +769,7 @@ with st.sidebar:
         "kimi-k2.5",
         "kimi-latest",
     ]
-    _DEFAULT_MODEL = DEFAULT_MODEL
+    _DEFAULT_MODEL = default_model()  # $CELLVOYAGER_MODEL (e.g. from .env), else the built-in default
     if st.session_state.get("home_model_name") in (None, "", "o3-mini", "claude-sonnet-4-6"):
         st.session_state["home_model_name"] = _DEFAULT_MODEL
     _model_picker(
@@ -779,6 +786,8 @@ with st.sidebar:
         "bedrock/us.anthropic.claude-sonnet-5-5",
         "bedrock/us.anthropic.claude-opus-5-5",
     ]
+    if st.session_state.get("home_execution_model") is None:
+        st.session_state["home_execution_model"] = default_execution_model() or ""
     if st.session_state.get("home_execution_model") == "claude-sonnet-4-6":
         st.session_state["home_execution_model"] = ""  # old default
     _model_picker(
@@ -993,7 +1002,7 @@ context_source: structured_fields
     _interactive_mode = st.session_state.home_interactive_mode
     _intervene_every = st.session_state.home_intervene_every
     _use_deepresearch = st.session_state.home_use_deepresearch
-    _model_name = st.session_state.home_model_name or DEFAULT_MODEL
+    _model_name = st.session_state.home_model_name or default_model()
     _execution_model = st.session_state.get("home_execution_model") or ""
     _base_url = (st.session_state.get("home_base_url") or "").strip()
     _execution_base_url = (st.session_state.get("home_execution_base_url") or "").strip()

@@ -6,9 +6,23 @@ CellVoyager is an AI agent that explores single-cell RNA-seq datasets. Given an 
 
 This is a fork of [zou-group/CellVoyager](https://github.com/zou-group/CellVoyager) with multi-provider LLM support (OpenAI, Anthropic, AWS Bedrock, Ollama and compatible endpoints).
 
+New to CellVoyager? The [tutorial](docs/tutorial.md) walks through a complete run on the example COVID-19 dataset: installing, setting up a model, downloading the data, what to enter in each field, and steering the agent.
+
 # Installation
 
-Clone the repository and create the conda environment (Python 3.12):
+CellVoyager needs Python 3.12 or later. Install it with uv (recommended), conda or pip.
+
+**uv** ([install uv](https://docs.astral.sh/uv/getting-started/installation/)):
+
+```bash
+git clone https://github.com/FredHutch/CellVoyager.git
+cd CellVoyager
+uv sync
+```
+
+`uv sync` creates `.venv` with Python 3.12 and the exact versions in `uv.lock`. Run the commands in this README through it by prefixing them with `uv run` (for example `uv run streamlit run gui/app.py`), or activate it first with `source .venv/bin/activate` and run them as written.
+
+**conda** (Python 3.12, from conda-forge):
 
 ```bash
 git clone https://github.com/FredHutch/CellVoyager.git
@@ -17,15 +31,23 @@ conda env create -f environment.yml
 conda activate CellVoyager
 ```
 
+**pip**, in a Python 3.12+ virtual environment: `pip install -r requirements.txt` installs the same pinned versions as `uv.lock`.
+
+The dependencies are declared in `pyproject.toml` (uv and pip) and `environment.yml` (conda), and a test checks that the two match. After changing them, run `uv lock` and `uv export --format requirements-txt --no-hashes --no-dev -o requirements.txt`.
+
 The Claude execution agent runs through the Claude Agent SDK, which the environment installs and which bundles the Claude Code CLI, so there's nothing else to install.
 
 ## Credentials
 
 CellVoyager can use OpenAI, Anthropic, AWS Bedrock, Ollama, Moonshot and any OpenAI- or Anthropic-compatible server (see [Models and providers](#models-and-providers)). Set credentials only for the providers you use, either in your shell or in a `.env` file in the project root. The CLI and the GUI load `.env` automatically, and it is git-ignored.
 
-With no model options, CellVoyager uses `anthropic/claude-sonnet-5-5` for everything, so the default setup only needs `ANTHROPIC_API_KEY`. This `.env` lists the settings for every provider; uncomment the ones you need:
+With no model options, CellVoyager uses `anthropic/claude-sonnet-5-5` for everything, so the default setup only needs `ANTHROPIC_API_KEY`. To use a different default model, set `CELLVOYAGER_MODEL` (and optionally `CELLVOYAGER_EXECUTION_MODEL`); the CLI uses them when you don't pass `--model-name` / `--execution-model`, and the GUI preselects them. This `.env` lists the settings for every provider; uncomment the ones you need:
 
 ```dotenv
+# Default models (optional; any provider/model string)
+# CELLVOYAGER_MODEL=ollama/deepseek-v4.1-flash:cloud
+# CELLVOYAGER_EXECUTION_MODEL=ollama/glm-5.3-flash:cloud
+
 # Anthropic API (the default models)
 ANTHROPIC_API_KEY=sk-ant-...
 
@@ -65,8 +87,10 @@ Before a run starts, the CLI and the GUI check that every model the run will use
 To run the test suite (it doesn't call any model APIs, so no keys are needed):
 
 ```bash
-pytest tests
+uv run pytest tests
 ```
+
+With conda or pip, run `pytest tests` in the activated environment.
 
 # Models and providers
 
@@ -119,6 +143,8 @@ Optional environment settings:
 
 | Variable | Effect |
 |---|---|
+| `CELLVOYAGER_MODEL` | Default hypothesis model (and, through it, the default for the other roles) when `--model-name` isn't given; the GUI preselects it |
+| `CELLVOYAGER_EXECUTION_MODEL` | Default execution model when `--execution-model` isn't given; the GUI preselects it |
 | `CELLVOYAGER_MAX_OUTPUT_TOKENS` | Output token limit per model call. Default: 64000 for models on the Anthropic Messages API (including Claude on Bedrock) and for Amazon Ergo; other models use the provider's default, which on the OpenAI API is the model's maximum. These requests are streamed, so a long reply doesn't run into the request timeout, and you only pay for the tokens actually generated (thinking included). If a model's own output limit is lower (some older Claude models), CellVoyager uses that limit instead. This setting doesn't apply to the execution agent, which manages its own limits |
 | `CELLVOYAGER_REASONING_EFFORT` | Reasoning effort, e.g. `low`, `medium`, `high`, for models that support it |
 | `CELLVOYAGER_LLM_TIMEOUT` | Request timeout in seconds (default 600). For streamed requests (Anthropic API, Claude on Bedrock, Converse) it applies to each wait for the next chunk rather than to the whole reply |
@@ -168,6 +194,8 @@ Ollama (local models or Ollama cloud models), for both roles:
 python run_cellvoyager.py --model-name ollama/qwen3-coder --h5ad-path data.h5ad --paper-path summary.txt
 ```
 
+Pull the model first (`ollama pull qwen3-coder`). Cloud models (names ending in `cloud`, such as `deepseek-v4.1-flash:cloud`) run on ollama.com through your local Ollama server: run `ollama signin` once, then `ollama pull` the model. The [tutorial](docs/tutorial.md) runs the example dataset this way.
+
 vLLM, LM Studio, or a company gateway that speaks the OpenAI API, with the legacy executor:
 
 ```bash
@@ -188,10 +216,10 @@ python run_cellvoyager.py --execution-model anthropic/claude-sonnet-5-5 \
 ## GUI (Recommended)
 
 ```bash
-streamlit run gui/app.py
+uv run streamlit run gui/app.py
 ```
 
-This opens a browser-based interface where you can upload datasets, configure settings, and monitor analyses in real time.
+(or `streamlit run gui/app.py` in an activated conda or pip environment). This opens a browser-based interface where you can upload datasets, configure settings, and monitor analyses in real time.
 
 It also simultaneously builds a Jupyter notebook in your `outputs/` folder. Uploaded datasets are saved under `gui_uploads/` (one folder per upload; delete old ones when you no longer need them). Notebook HTML output and chat replies are sanitized before display, so scripts, iframes and `<style>` blocks in them are not rendered.
 
@@ -282,7 +310,7 @@ Download the `.h5ad` object (about 1.7 GB):
 curl -o example/covid19.h5ad "https://hosted-matrices-prod.s3-us-west-2.amazonaws.com/Single_cell_atlas_of_peripheral_immune_response_to_SARS_CoV_2_infection-25/Single_cell_atlas_of_peripheral_immune_response_to_SARS_CoV_2_infection.h5ad"
 ```
 
-Then either run the GUI and drag the dataset into it, or run `python run_cellvoyager.py` from the repository root; with no arguments it uses `example/covid19.h5ad` and `example/covid19_summary.txt`.
+Then either run the GUI and drag the dataset into it, or run `python run_cellvoyager.py` from the repository root; with no arguments it uses `example/covid19.h5ad` and `example/covid19_summary.txt`. The [tutorial](docs/tutorial.md) covers this run step by step, including the context to enter in the GUI and feedback to try at each pause.
 
 To write a context file (`--paper-path`) for your own dataset from a paper, use [`cellvoyager/prompts/summarization.txt`](cellvoyager/prompts/summarization.txt) as a template: replace `{paper_txt}` with the paper's text and give it to an LLM. It asks for a six-paragraph summary with "Biological background", "Paper's computational analyses" and "Paper's dataset description" sections; `example/covid19_summary.txt` follows that format.
 

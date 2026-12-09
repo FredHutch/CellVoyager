@@ -80,6 +80,10 @@ def _run_env(pause_between_analyses: bool) -> dict:
     # The GUI always passes --interactive (for Stop/pause plumbing); this decides whether
     # the agent also pauses between analyses (Interactive mode checkbox).
     env["CELLVOYAGER_PAUSE_BETWEEN_ANALYSES"] = "1" if pause_between_analyses else "0"
+    # The GUI passes its model choices as flags; the .env defaults already seeded those choices,
+    # and must not override them (e.g. "Same as hypothesis model" for the execution model).
+    env.pop("CELLVOYAGER_MODEL", None)
+    env.pop("CELLVOYAGER_EXECUTION_MODEL", None)
     return env
 
 
@@ -114,8 +118,8 @@ _SESSION_DEFAULTS = [
     ("home_intervene_every", 1),
     ("home_ding_on_pause", False),
     ("home_use_deepresearch", False),
-    ("home_model_name", "anthropic/claude-sonnet-5-5"),
-    ("home_execution_model", ""),
+    ("home_model_name", None),  # filled from CELLVOYAGER_MODEL / the built-in default
+    ("home_execution_model", None),  # filled from CELLVOYAGER_EXECUTION_MODEL, else "same as hypothesis"
     ("home_base_url", ""),
     ("home_execution_base_url", ""),
     ("home_research_model", ""),
@@ -408,6 +412,64 @@ def _parse_run_progress(log_text: str) -> tuple[int, int]:
     if completed > 0 and current <= completed:
         current = completed + 1
     return completed, current
+
+
+_PHASE_MARKERS = (
+    # (log text, phase key) in the order a run prints them
+    ("Loading h5ad metadata", "metadata"),
+    ("Loading anndata for summarization", "metadata"),
+    ("Running DeepResearch", "research"),
+    ("Generating new analysis idea", "plan"),
+    ("Using seeded hypothesis", "plan"),
+    ("Generated Initial Analysis Plan for Analysis", "notebook"),
+)
+
+
+def _format_elapsed(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    return f"{seconds // 60}m {seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+def _run_phase(log_text: str, started_at: float | None = None) -> str | None:
+    """What the run is doing before its current notebook exists, from the run log; None when
+    there's nothing to report. The planning phase prints little, so without this the page
+    looks idle for minutes."""
+    if not log_text:
+        return "Starting the run…"
+    last_key, last_pos = None, -1
+    for marker, key in _PHASE_MARKERS:
+        pos = log_text.rfind(marker)
+        if pos > last_pos:
+            last_key, last_pos = key, pos
+    _, current = _parse_run_progress(log_text)
+    if last_key == "metadata":
+        text = "Reading the dataset's metadata…"
+    elif last_key == "research":
+        text = "Researching background with web search (DeepResearch). This can take several minutes…"
+    elif last_key == "plan":
+        critique = "Self-critique: ❌" not in log_text
+        steps = "a draft, a self-critique and a revision" if critique else "a draft"
+        text = (
+            f"Generating the analysis plan for Analysis {current} ({steps}). This takes a few "
+            "minutes; the notebook appears here when it's done."
+        )
+    elif last_key == "notebook":
+        text = f"Plan ready. Starting the notebook for Analysis {current} and loading the dataset…"
+    else:
+        text = "Starting the run…"
+    if started_at:
+        text += f" ({_format_elapsed(time.time() - started_at)} since the run started)"
+    return text
+
+
+def _run_started_at(output_dir: str | None) -> float | None:
+    """When the run started: the GUI writes .run_config.json at launch."""
+    if not output_dir:
+        return None
+    try:
+        return (Path(output_dir) / _RUN_CONFIG_FILE).stat().st_mtime
+    except OSError:
+        return None
 
 
 def _get_run_log() -> str:

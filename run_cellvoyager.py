@@ -8,7 +8,13 @@ import time
 from pathlib import Path
 from dotenv import load_dotenv
 from cellvoyager.llm import DEFAULT_MODEL, LLMConfigError, check_credentials, describe, parse_model_spec
-from cellvoyager.llm.spec import describe_aws_auth, resolve_execution_spec, resolve_research_spec
+from cellvoyager.llm.spec import (
+    default_execution_model,
+    default_model,
+    describe_aws_auth,
+    resolve_execution_spec,
+    resolve_research_spec,
+)
 
 load_dotenv()
 
@@ -135,11 +141,12 @@ def build_parser() -> argparse.ArgumentParser:
     # Optional arguments with defaults
     parser.add_argument(
         "--model-name",
-        default=DEFAULT_MODEL,
+        default=default_model(),
         help=(
             "Hypothesis-generation model as provider/model: openai/..., anthropic/..., "
             "bedrock/<Bedrock model ID>, ollama/..., moonshot/..., openai-compatible/... "
-            f"Bare names like claude-sonnet-5-5 or gpt-6.2-astra also work. Default: {DEFAULT_MODEL}"
+            "Bare names like claude-sonnet-5-5 or gpt-6.2-astra also work. "
+            f"Default: $CELLVOYAGER_MODEL if set, else {DEFAULT_MODEL} (currently: {default_model()})"
         ),
     )
     parser.add_argument(
@@ -149,9 +156,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--execution-model",
-        default=None,
+        default=default_execution_model(),
         help=(
-            "Model for code execution. Claude mode needs an Anthropic-compatible endpoint: "
+            "Model for code execution ($CELLVOYAGER_EXECUTION_MODEL if set). "
+            "Claude mode needs an Anthropic-compatible endpoint: "
             "anthropic/<model>, bedrock/<Claude model ID>, or ollama/<model>. Legacy mode takes any "
             "provider. Default: --model-name (always in legacy mode; in claude mode when it can drive "
             "the agent). Otherwise Claude Sonnet 5.5 on the same provider (Bedrock) when the hypothesis "

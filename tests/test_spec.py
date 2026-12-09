@@ -119,3 +119,24 @@ def test_ergo():
     assert resolve_execution_spec(None, None, glob, "claude").id == "bedrock/global.anthropic.claude-sonnet-5-5"
     assert resolve_execution_spec(None, None, us, "legacy") == us
     assert resolve_research_spec(None, us) is None  # no built-in web search on Bedrock
+
+
+def test_default_models_from_env(monkeypatch):
+    from cellvoyager.llm.spec import DEFAULT_MODEL, default_execution_model, default_model
+
+    assert default_model() == DEFAULT_MODEL and default_execution_model() is None
+    monkeypatch.setenv("CELLVOYAGER_MODEL", " ollama/deepseek-v4.1-flash:cloud ")
+    monkeypatch.setenv("CELLVOYAGER_EXECUTION_MODEL", "bedrock/us.anthropic.claude-sonnet-5-5")
+    assert default_model() == "ollama/deepseek-v4.1-flash:cloud"
+    assert default_execution_model() == "bedrock/us.anthropic.claude-sonnet-5-5"
+
+
+def test_cli_default_model_from_env(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "CELLVOYAGER_MODEL": "ollama/deepseek-v4.1-flash:cloud"}
+    out = subprocess.run([sys.executable, "run_cellvoyager.py", "--help"], capture_output=True, text=True, env=env,
+                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    assert "currently: ollama/deepseek-v4.1-flash:cloud" in " ".join(out.stdout.split())
